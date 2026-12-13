@@ -431,13 +431,21 @@ SbDecodeTarget SbPlayerGetCurrentFrame(SbPlayer player) {
         std::lock_guard<std::mutex> lk(player->mu);
         ticket = player->ticket;
         int64_t now_pts = current_pts_locked(player);
-        while (player->frames.size() > 1 && player->frames[1].pts_us <= now_pts) {
-            player->frames.pop_front();
-        }
-        if (!player->frames.empty()) {
-            player->current = player->frames.front();
-            player->has_current = true;
-            if (player->frames.size() > 1 || player->frames.front().pts_us <= now_pts) {
+        bool paused = (player->playback_rate <= 0.0);
+        if (paused) {
+            if (!player->has_current && !player->frames.empty()) {
+                player->current = player->frames.front();
+                player->has_current = true;
+            }
+        } else {
+            while (!player->frames.empty() && player->frames.front().pts_us <= now_pts) {
+                player->current = std::move(player->frames.front());
+                player->has_current = true;
+                player->frames.pop_front();
+            }
+            if (!player->has_current && !player->frames.empty()) {
+                player->current = std::move(player->frames.front());
+                player->has_current = true;
                 player->frames.pop_front();
             }
         }
@@ -445,7 +453,7 @@ SbDecodeTarget SbPlayerGetCurrentFrame(SbPlayer player) {
             frame_copy = player->current;
             have = true;
         }
-        if (player->video_needs_data_pending && !player->video_eos && player->frames.size() < 2) {
+        if (!paused && player->video_needs_data_pending && !player->video_eos && player->frames.size() < 2) {
             player->video_needs_data_pending = false;
             ask_more = true;
         }

@@ -14,10 +14,11 @@ if [ ! -f dist/keys/key.pem ]; then
         keygen dist/keys
 fi
 
+ver=$(python3 -c 'import json; print(json.load(open("manifest.json"))["version"])')
 rm -rf "$out"
 cargo run -q --manifest-path "$matte/src/Cargo.toml" -p matte-appctl -- \
     pack manifest.json dist/payload-x86_64 "$out" \
-    --tag 0.1.0 --key dist/keys/key.pem --reference ghcr.io/ghadisaab/matte-cobalt --tag-signature
+    --tag "$ver" --key dist/keys/key.pem --reference ghcr.io/ghadisaab/matte-cobalt --tag-signature
 
 pub=$(cat dist/keys/key.pub)
 cat > dist/repo.toml <<REPO
