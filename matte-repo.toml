@@ -1,0 +1,20 @@
+format = 2
+name = "Cobalt"
+description = "Minimal Google Cobalt 25 Evergreen (Starboard 16) GPU DMA-BUF runtime for Matte OS."
+homepage = "https://github.com/GhadiSaab/matte-cobalt"
+
+[[apps]]
+id = "dev.ghadisaab.cobalt"
+oci = "ghcr.io/ghadisaab/matte-cobalt"
+name = "Cobalt"
+summary = "Minimal GPU-accelerated web video runtime for the TV"
+description = "Google Cobalt 25 Evergreen running in a Matte sandbox over zero-copy GBM/EGL DMA-BUF with Matte's FFmpeg (3-plane YUV420) and 4K support."
+color = "#DC2626"
+mono = "Co"
+categories = ["video"]
+keys = [{ id = "2026-12", pem = """
+-----BEGIN PUBLIC KEY-----
+MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEal6vtlUtdgGMfNaWdCQHIxWNe4yG
+cQBpBAOSck/pXQE9IOFDTpEY0h7dHvxOEJ0YRWPSAykKwTzDkrWm2WZzdg==
+-----END PUBLIC KEY-----
+""" }]

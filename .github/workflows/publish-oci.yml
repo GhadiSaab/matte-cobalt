@@ -1,0 +1,47 @@
+name: Publish OCI Artifact to GHCR
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub release tag containing cobalt-oci.tar"
+        required: true
+        default: "v0.1.0"
+      app_version:
+        description: "OCI app version tag"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install ORAS
+        uses: oras-project/setup-oras@v1
+
+      - name: Download signed OCI layout from release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download "${{ inputs.release_tag }}" -R "${{ github.repository }}" -p "cobalt-oci.tar" -D /tmp
+          mkdir -p /tmp/oci
+          tar -xf /tmp/cobalt-oci.tar -C /tmp
+
+      - name: Log in to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Push signed OCI manifest and cosign signature to GHCR
+        run: |
+          REPO="ghcr.io/${{ github.repository_owner }}/matte-cobalt"
+          REPO="${REPO,,}"
+          VER="${{ inputs.app_version }}"
+          SIG_TAG=$(jq -r '.manifests[] | .annotations["org.opencontainers.image.ref.name"] | select(endswith(".sig"))' /tmp/oci/index.json)
+          echo "Pushing $VER and $SIG_TAG to $REPO"
+          oras cp --from-oci-layout "/tmp/oci:${VER}" "${REPO}:${VER}"
+          oras cp --from-oci-layout "/tmp/oci:${SIG_TAG}" "${REPO}:${SIG_TAG}"
+          oras tag "${REPO}:${VER}" latest
