@@ -1,0 +1,13 @@
+CXX := g++
+CXXFLAGS := -O2 -std=c++17 -fPIC -DSTARBOARD \
+  -Istarboard-ref \
+  -DSTARBOARD_CONFIGURATION_INCLUDE=\"$(CURDIR)/src/matte_sb_config.h\" \
+  -Wno-unused-parameter -Wno-deprecated-declarations
+
+LDFLAGS := -rdynamic -Wl,--export-dynamic -lEGL -lGLESv2 -ldl -lpthread
+
+matte-cobalt-smoke: src/main.cpp src/matte_starboard.cpp starboard-ref/starboard/shared/gles/system_gles3.cc
+	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
+
+clean:
+	rm -f matte-cobalt-smoke

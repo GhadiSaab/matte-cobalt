@@ -1,0 +1,10 @@
+/target/
+/dist/
+/evergreen/
+/starboard-ref/
+/.cargo-cache/
+/shots/
+/matte-cobalt-smoke
+*.tar
+*.ext4
+*.crx

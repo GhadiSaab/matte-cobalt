@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+
+matte=${1:-../tvos}
+out=${2:-dist/oci}
+matte=$(cd "$matte" && pwd)
+
+sh tools/payload.sh
+
+mkdir -p dist/keys
+if [ ! -f dist/keys/key.pem ]; then
+    cargo run -q --manifest-path "$matte/src/Cargo.toml" -p matte-appctl -- \
+        keygen dist/keys
+fi
+
+rm -rf "$out"
+cargo run -q --manifest-path "$matte/src/Cargo.toml" -p matte-appctl -- \
+    pack manifest.json dist/payload-x86_64 "$out" \
+    --tag 0.1.0 --key dist/keys/key.pem --reference ghcr.io/ghadisaab/matte-cobalt
+
+pub=$(cat dist/keys/key.pub)
+cat > dist/repo.toml <<REPO
+format = 2
+name = "Local Cobalt Dev"
+description = "Local matte-cobalt PoC repository"
+
+[[apps]]
+id = "dev.ghadisaab.cobalt"
+oci = "ghcr.io/ghadisaab/matte-cobalt"
+name = "YouTube TV"
+summary = "Google Cobalt 25 Evergreen PoC"
+description = "Minimal Cobalt 25 Evergreen TV runtime with FFmpeg SbPlayer."
+color = "#DC2626"
+mono = "YT"
+categories = ["video"]
+keys = [{ id = "dev", pem = """
+$pub
+""" }]
+REPO
+
+echo "Packed OCI layout at: $out"
+du -sh "$out"

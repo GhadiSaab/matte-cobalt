@@ -1,0 +1,1293 @@
+// Minimal Starboard 16 implementation for Matte Cobalt Evergreen PoC.
+// Provides POSIX sockets + epoll waiter, file storage, event scheduler,
+// headless Mesa EGL surfaceless pbuffer (1920x1080), and Phase 0 media stubs.
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <dirent.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/random.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/sysinfo.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <queue>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
+
+#include "starboard/audio_sink.h"
+#include "starboard/configuration.h"
+#include "starboard/configuration_constants.h"
+#include "starboard/cpu_features.h"
+#include "starboard/decode_target.h"
+#include "starboard/drm.h"
+#include "starboard/egl.h"
+#include "starboard/event.h"
+#include "starboard/file.h"
+#include "starboard/gles.h"
+#include "starboard/log.h"
+#include "starboard/media.h"
+#include "starboard/microphone.h"
+#include "starboard/player.h"
+#include "starboard/socket.h"
+#include "starboard/socket_waiter.h"
+#include "starboard/speech_synthesis.h"
+#include "starboard/storage.h"
+#include "starboard/system.h"
+#include "starboard/thread.h"
+#include "starboard/time_zone.h"
+#include <dlfcn.h>
+#include <execinfo.h>
+#include "matte_cobalt_bridge.h"
+#include "starboard/input.h"
+#include "starboard/key.h"
+#include "starboard/window.h"
+
+// Internal state managed by matte_cobalt_start / matte_cobalt_stop
+static std::string g_content_dir;
+static std::string g_font_dir;
+static std::string g_font_cfg_dir;
+static std::string g_cache_dir;
+static std::string g_storage_dir;
+static std::string g_render_node;
+static uint32_t g_win_width = 1920;
+static uint32_t g_win_height = 1080;
+static std::atomic<bool> g_stop_requested{false};
+static std::atomic<uint64_t> g_swap_count{0};
+static CobaltFrameCallback g_on_frame = nullptr;
+static CobaltDmabufCallback g_on_dmabuf = nullptr;
+static void* g_on_frame_ud = nullptr;
+static void* g_cobalt_dl = nullptr;
+static void (*g_cobalt_event_handle)(const SbEvent*) = nullptr;
+static SbWindow g_active_window = kSbWindowInvalid;
+
+// ============================================================================
+// 0. GLIBC_2.3.2 pthread_cond_* bridge for unversioned Evergreen libcobalt.so
+// ============================================================================
+// libcobalt.so has no ELF symbol version table, so ld.so resolves its unversioned
+// pthread_cond_* imports to glibc's oldest @GLIBC_2.2.5 compat symbols, which
+// ignore CLOCK_MONOTONIC and cause pthread_cond_timedwait to spin at 100% CPU!
+// Exporting these wrappers from matte-cobalt forwards unversioned callers to
+// glibc's modern GLIBC_2.3.2 pthread_cond_* implementations via dlvsym.
+extern "C" {
+int pthread_cond_init(pthread_cond_t* cond, const pthread_condattr_t* attr) noexcept {
+    static auto fn = reinterpret_cast<int (*)(pthread_cond_t*, const pthread_condattr_t*)>(
+        dlvsym(RTLD_NEXT, "pthread_cond_init", "GLIBC_2.3.2"));
+    return fn(cond, attr);
+}
+int pthread_cond_destroy(pthread_cond_t* cond) noexcept {
+    static auto fn = reinterpret_cast<int (*)(pthread_cond_t*)>(
+        dlvsym(RTLD_NEXT, "pthread_cond_destroy", "GLIBC_2.3.2"));
+    return fn(cond);
+}
+int pthread_cond_wait(pthread_cond_t* cond, pthread_mutex_t* mutex) {
+    static auto fn = reinterpret_cast<int (*)(pthread_cond_t*, pthread_mutex_t*)>(
+        dlvsym(RTLD_NEXT, "pthread_cond_wait", "GLIBC_2.3.2"));
+    return fn(cond, mutex);
+}
+int pthread_cond_timedwait(pthread_cond_t* cond, pthread_mutex_t* mutex, const struct timespec* abstime) {
+    static auto fn = reinterpret_cast<int (*)(pthread_cond_t*, pthread_mutex_t*, const struct timespec*)>(
+        dlvsym(RTLD_NEXT, "pthread_cond_timedwait", "GLIBC_2.3.2"));
+    return fn(cond, mutex, abstime);
+}
+int pthread_cond_signal(pthread_cond_t* cond) noexcept {
+    static auto fn = reinterpret_cast<int (*)(pthread_cond_t*)>(
+        dlvsym(RTLD_NEXT, "pthread_cond_signal", "GLIBC_2.3.2"));
+    return fn(cond);
+}
+int pthread_cond_broadcast(pthread_cond_t* cond) noexcept {
+    static auto fn = reinterpret_cast<int (*)(pthread_cond_t*)>(
+        dlvsym(RTLD_NEXT, "pthread_cond_broadcast", "GLIBC_2.3.2"));
+    return fn(cond);
+}
+}
+
+// ============================================================================
+// 1. Starboard 16 Configuration Constants
+// ============================================================================
+const size_t kSbDefaultMmapThreshold = 256 * 1024U;
+const int32_t kSbFileMaxName = 255;
+const uint32_t kSbFileMaxOpen = 256;
+const char kSbFileAltSepChar = '/';
+const char* kSbFileAltSepString = "/";
+const uint32_t kSbFileMaxPath = 4096;
+const char kSbFileSepChar = '/';
+const char* kSbFileSepString = "/";
+const bool kSbHasMediaWebmVp9Support = true;
+const bool kSbHasThreadPrioritySupport = false;
+const size_t kSbMallocAlignment = 16;
+const uint32_t kSbMaxThreadLocalKeys = 512;
+const int32_t kSbMaxThreadNameLength = 16;
+const char* kSbMemoryLogPath = "/tmp/starboard";
+const uint32_t kSbMediaMaxAudioBitrateInBitsPerSecond = 40 * 1024 * 1024;
+const uint32_t kSbMediaMaxVideoBitrateInBitsPerSecond = 200 * 1024 * 1024;
+const uint32_t kSbMediaVideoFrameAlignment = 256;
+const size_t kSbMemoryPageSize = 4096;
+const uint32_t kSbNetworkReceiveBufferSize = 0;
+const uint32_t kSbMaxThreads = 90;
+const char kSbPathSepChar = ':';
+const char* kSbPathSepString = ":";
+const int kSbPreferredRgbaByteOrder = SB_PREFERRED_RGBA_BYTE_ORDER_RGBA;
+const uint32_t kSbMaxSystemPathCacheDirectorySize = 24 * 1024 * 1024;
+
+// ============================================================================
+// 2. Logging
+// ============================================================================
+extern "C" {
+void SbLog(SbLogPriority priority, const char* message) {
+    std::fprintf(stderr, "[cobalt:%d] %s", (int)priority, message ? message : "");
+    std::fflush(stderr);
+}
+void SbLogFlush() { std::fflush(stderr); }
+void SbLogFormat(const char* format, va_list arguments) {
+    std::vfprintf(stderr, format, arguments);
+}
+void SbLogRaw(const char* message) {
+    if (message) std::fputs(message, stderr);
+}
+void SbLogRawFormat(const char* format, va_list arguments) {
+    std::vfprintf(stderr, format, arguments);
+}
+}
+
+// ============================================================================
+// 3. Event Loop & Scheduler
+// ============================================================================
+struct ScheduledEvent {
+    SbEventId id;
+    int64_t due_us;
+    SbEventCallback cb;
+    void* ctx;
+};
+
+static std::mutex g_ev_mu;
+static std::condition_variable g_ev_cv;
+static std::vector<ScheduledEvent> g_scheduled;
+static std::atomic<SbEventId> g_next_ev_id{1};
+
+static int64_t now_mono_us() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000LL;
+}
+
+extern "C" {
+SbEventId SbEventSchedule(SbEventCallback callback, void* context, int64_t delay) {
+    if (!callback) return kSbEventIdInvalid;
+    SbEventId id = g_next_ev_id.fetch_add(1);
+    int64_t due = now_mono_us() + (delay > 0 ? delay : 0);
+    {
+        std::lock_guard<std::mutex> lk(g_ev_mu);
+        g_scheduled.push_back({id, due, callback, context});
+    }
+    g_ev_cv.notify_one();
+    return id;
+}
+
+void SbEventCancel(SbEventId id) {
+    std::lock_guard<std::mutex> lk(g_ev_mu);
+    g_scheduled.erase(
+        std::remove_if(g_scheduled.begin(), g_scheduled.end(),
+                       [id](const ScheduledEvent& e) { return e.id == id; }),
+        g_scheduled.end());
+}
+}
+
+void matte_pump_events_for_ms(int duration_ms) {
+    int64_t end_us = now_mono_us() + (int64_t)duration_ms * 1000LL;
+    while (!g_stop_requested.load() && now_mono_us() < end_us) {
+        std::vector<ScheduledEvent> ready;
+        int64_t next_due = end_us;
+        {
+            std::unique_lock<std::mutex> lk(g_ev_mu);
+            int64_t now = now_mono_us();
+            auto it = g_scheduled.begin();
+            while (it != g_scheduled.end()) {
+                if (it->due_us <= now) {
+                    ready.push_back(*it);
+                    it = g_scheduled.erase(it);
+                } else {
+                    if (it->due_us < next_due) next_due = it->due_us;
+                    ++it;
+                }
+            }
+            if (ready.empty()) {
+                int64_t wait_us = std::min(next_due - now, (int64_t)20000);
+                if (wait_us > 0) {
+                    g_ev_cv.wait_for(lk, std::chrono::microseconds(wait_us));
+                }
+                continue;
+            }
+        }
+        for (auto& ev : ready) {
+            if (ev.cb) ev.cb(ev.ctx);
+        }
+    }
+}
+
+// ============================================================================
+// 4. EGL/GBM (zero-copy DMA-BUF when render_node is set) or Surfaceless Pbuffer
+// ============================================================================
+struct SbWindowPrivate {
+    int width;
+    int height;
+};
+
+#ifndef EGL_PLATFORM_GBM_KHR
+#define EGL_PLATFORM_GBM_KHR 0x31D7
+#endif
+#define MATTE_GBM_FORMAT_ARGB8888 0x34325241u
+#define MATTE_GBM_BO_USE_RENDERING (1u << 2)
+
+struct GbmApi {
+    void* dl = nullptr;
+    void* (*create_device)(int fd) = nullptr;
+    void* (*surface_create)(void* gbm, uint32_t w, uint32_t h, uint32_t fmt, uint32_t flags) = nullptr;
+    void* (*surface_lock_front_buffer)(void* surf) = nullptr;
+    void (*surface_release_buffer)(void* surf, void* bo) = nullptr;
+    int (*bo_get_fd)(void* bo) = nullptr;
+    uint32_t (*bo_get_stride)(void* bo) = nullptr;
+    uint32_t (*bo_get_format)(void* bo) = nullptr;
+    uint64_t (*bo_get_modifier)(void* bo) = nullptr;
+    uint32_t (*bo_get_offset)(void* bo, int plane) = nullptr;
+};
+
+struct GbmSlot {
+    void* bo = nullptr;
+    int dmabuf_fd = -1;
+    bool locked = false;
+};
+
+static GbmApi g_gbm;
+static int g_drm_fd = -1;
+static void* g_gbm_dev = nullptr;
+static void* g_gbm_surf = nullptr;
+static std::mutex g_gbm_mu;
+static GbmSlot g_gbm_slots[3];
+static bool g_use_gbm = false;
+static std::mutex g_vsync_mu;
+static std::condition_variable g_vsync_cv;
+static uint64_t g_vsync_seq = 0;
+
+static EGLDisplay g_egl_dpy = EGL_NO_DISPLAY;
+static EGLSurface g_main_surface = EGL_NO_SURFACE;
+static int g_surf_w = 1920;
+static int g_surf_h = 1080;
+
+static bool init_gbm() {
+    if (g_render_node.empty()) return false;
+    g_gbm.dl = dlopen("libgbm.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (!g_gbm.dl) {
+        std::fprintf(stderr, "[matte-cobalt] dlopen(libgbm.so.1) failed: %s\n", dlerror());
+        return false;
+    }
+    g_gbm.create_device = reinterpret_cast<decltype(g_gbm.create_device)>(dlsym(g_gbm.dl, "gbm_create_device"));
+    g_gbm.surface_create = reinterpret_cast<decltype(g_gbm.surface_create)>(dlsym(g_gbm.dl, "gbm_surface_create"));
+    g_gbm.surface_lock_front_buffer = reinterpret_cast<decltype(g_gbm.surface_lock_front_buffer)>(dlsym(g_gbm.dl, "gbm_surface_lock_front_buffer"));
+    g_gbm.surface_release_buffer = reinterpret_cast<decltype(g_gbm.surface_release_buffer)>(dlsym(g_gbm.dl, "gbm_surface_release_buffer"));
+    g_gbm.bo_get_fd = reinterpret_cast<decltype(g_gbm.bo_get_fd)>(dlsym(g_gbm.dl, "gbm_bo_get_fd"));
+    g_gbm.bo_get_stride = reinterpret_cast<decltype(g_gbm.bo_get_stride)>(dlsym(g_gbm.dl, "gbm_bo_get_stride"));
+    g_gbm.bo_get_format = reinterpret_cast<decltype(g_gbm.bo_get_format)>(dlsym(g_gbm.dl, "gbm_bo_get_format"));
+    g_gbm.bo_get_modifier = reinterpret_cast<decltype(g_gbm.bo_get_modifier)>(dlsym(g_gbm.dl, "gbm_bo_get_modifier"));
+    g_gbm.bo_get_offset = reinterpret_cast<decltype(g_gbm.bo_get_offset)>(dlsym(g_gbm.dl, "gbm_bo_get_offset"));
+    if (!g_gbm.create_device || !g_gbm.surface_create || !g_gbm.surface_lock_front_buffer ||
+        !g_gbm.surface_release_buffer || !g_gbm.bo_get_fd || !g_gbm.bo_get_stride) {
+        return false;
+    }
+    g_drm_fd = open(g_render_node.c_str(), O_RDWR | O_CLOEXEC);
+    if (g_drm_fd < 0) {
+        std::fprintf(stderr, "[matte-cobalt] open(%s) failed: %s\n", g_render_node.c_str(), std::strerror(errno));
+        return false;
+    }
+    g_gbm_dev = g_gbm.create_device(g_drm_fd);
+    if (!g_gbm_dev) {
+        std::fprintf(stderr, "[matte-cobalt] gbm_create_device failed\n");
+        return false;
+    }
+    g_use_gbm = true;
+    std::fprintf(stderr, "[matte-cobalt] GBM initialized on %s\n", g_render_node.c_str());
+    return true;
+}
+
+static SbEglDisplay MatteEglGetDisplay(SbEglNativeDisplayType /*display_id*/) {
+    if (g_egl_dpy != EGL_NO_DISPLAY) return g_egl_dpy;
+    auto get_platform = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(
+        eglGetProcAddress("eglGetPlatformDisplayEXT"));
+    if (g_use_gbm && g_gbm_dev && get_platform) {
+        g_egl_dpy = get_platform(EGL_PLATFORM_GBM_KHR, g_gbm_dev, nullptr);
+        std::fprintf(stderr, "[egl] GetPlatformDisplay(GBM) -> %p (err=0x%x)\n", g_egl_dpy, eglGetError());
+        std::fflush(stderr);
+    }
+    if (g_egl_dpy == EGL_NO_DISPLAY && get_platform) {
+        g_egl_dpy = get_platform(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
+        std::fprintf(stderr, "[egl] GetPlatformDisplay(SURFACELESS) -> %p\n", g_egl_dpy);
+        std::fflush(stderr);
+    }
+    if (g_egl_dpy == EGL_NO_DISPLAY) {
+        g_egl_dpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+    }
+    return g_egl_dpy;
+}
+
+static SbEglBoolean MatteEglInitialize(SbEglDisplay dpy, SbEglInt32* major, SbEglInt32* minor) {
+    SbEglBoolean ok = eglInitialize(dpy, major, minor);
+    std::fprintf(stderr, "[egl] Initialize(%p) -> %d (%d.%d, err=0x%x) vendor=%s\n",
+                 dpy, (int)ok, major ? *major : -1, minor ? *minor : -1, eglGetError(),
+                 ok ? (eglQueryString(dpy, EGL_VENDOR) ?: "?") : "?");
+    std::fflush(stderr);
+    return ok;
+}
+
+static SbEglBoolean MatteEglChooseConfig(
+    SbEglDisplay dpy,
+    const SbEglInt32* attrib_list,
+    SbEglConfig* configs,
+    SbEglInt32 config_size,
+    SbEglInt32* num_config
+) {
+    std::vector<EGLint> patched;
+    if (attrib_list) {
+        for (int i = 0; attrib_list[i] != EGL_NONE; i += 2) {
+            EGLint k = attrib_list[i];
+            EGLint v = attrib_list[i + 1];
+            if (k == EGL_SURFACE_TYPE) {
+                if (g_use_gbm) {
+                    // Mesa GBM configs only expose EGL_WINDOW_BIT (never EGL_PBUFFER_BIT).
+                    v = (v & ~EGL_PBUFFER_BIT) | EGL_WINDOW_BIT;
+                } else {
+                    v = (v & ~EGL_WINDOW_BIT) | EGL_PBUFFER_BIT;
+                }
+            }
+            patched.push_back(k);
+            patched.push_back(v);
+        }
+    }
+    patched.push_back(EGL_NONE);
+    SbEglBoolean ok = eglChooseConfig(dpy, patched.data(), configs, config_size, num_config);
+    if (g_use_gbm) {
+        std::fprintf(stderr, "[egl] GBM ChooseConfig -> %d (num=%d, err=0x%x)\n",
+                     (int)ok, num_config ? *num_config : -1, eglGetError());
+        std::fflush(stderr);
+    }
+    return ok;
+}
+
+static SbEglSurface MatteEglCreatePbufferSurface(
+    SbEglDisplay dpy,
+    SbEglConfig config,
+    const SbEglInt32* attrib_list
+) {
+    if (g_use_gbm && g_gbm_dev) {
+        uint32_t w = 1, h = 1;
+        if (attrib_list) {
+            for (int i = 0; attrib_list[i] != EGL_NONE; i += 2) {
+                if (attrib_list[i] == EGL_WIDTH && attrib_list[i + 1] > 0) w = (uint32_t)attrib_list[i + 1];
+                if (attrib_list[i] == EGL_HEIGHT && attrib_list[i + 1] > 0) h = (uint32_t)attrib_list[i + 1];
+            }
+        }
+        EGLint visual_id = 0;
+        eglGetConfigAttrib(dpy, config, EGL_NATIVE_VISUAL_ID, &visual_id);
+        uint32_t gbm_fmt = visual_id ? (uint32_t)visual_id : MATTE_GBM_FORMAT_ARGB8888;
+        void* dummy_gbm = g_gbm.surface_create(g_gbm_dev, w, h, gbm_fmt, MATTE_GBM_BO_USE_RENDERING);
+        if (dummy_gbm) {
+            EGLSurface s = eglCreateWindowSurface(dpy, config, (EGLNativeWindowType)dummy_gbm, nullptr);
+            std::fprintf(stderr, "[egl] GBM CreatePbufferSurface(%ux%u) -> %p (err=0x%x)\n", w, h, s, eglGetError());
+            std::fflush(stderr);
+            return s;
+        }
+    }
+    return eglCreatePbufferSurface(dpy, config, attrib_list);
+}
+
+static SbEglContext MatteEglCreateContext(
+    SbEglDisplay dpy,
+    SbEglConfig config,
+    SbEglContext share,
+    const SbEglInt32* attrib_list
+) {
+    EGLContext ctx = eglCreateContext(dpy, config, share, attrib_list);
+    std::fprintf(stderr, "[egl] CreateContext -> %p (err=0x%x)\n", ctx, eglGetError());
+    std::fflush(stderr);
+    return ctx;
+}
+
+static SbEglBoolean MatteEglMakeCurrent(
+    SbEglDisplay dpy,
+    SbEglSurface draw,
+    SbEglSurface read,
+    SbEglContext ctx
+) {
+    static int mc_logged = 0;
+    EGLBoolean ok = eglMakeCurrent(dpy, draw, read, ctx);
+    if (!ok || mc_logged < 5) {
+        mc_logged++;
+        const char* ren = (ok && ctx != EGL_NO_CONTEXT) ? (const char*)glGetString(GL_RENDERER) : "-";
+        std::fprintf(stderr, "[egl] MakeCurrent(draw=%p, ctx=%p) -> %d (err=0x%x, renderer=%s)\n",
+                     draw, ctx, (int)ok, eglGetError(), ren ? ren : "?");
+        std::fflush(stderr);
+    }
+    return ok;
+}
+
+static SbEglSurface MatteEglCreateWindowSurface(
+    SbEglDisplay dpy,
+    SbEglConfig config,
+    SbEglNativeWindowType /*win*/,
+    const SbEglInt32* /*attrib_list*/
+) {
+    if (g_use_gbm && g_gbm_dev) {
+        EGLint visual_id = 0;
+        eglGetConfigAttrib(dpy, config, EGL_NATIVE_VISUAL_ID, &visual_id);
+        uint32_t gbm_fmt = visual_id ? (uint32_t)visual_id : MATTE_GBM_FORMAT_ARGB8888;
+        g_gbm_surf = g_gbm.surface_create(
+            g_gbm_dev, (uint32_t)g_surf_w, (uint32_t)g_surf_h,
+            gbm_fmt, MATTE_GBM_BO_USE_RENDERING);
+        if (g_gbm_surf) {
+            g_main_surface = eglCreateWindowSurface(dpy, config, (EGLNativeWindowType)g_gbm_surf, nullptr);
+            std::fprintf(stderr, "[egl] GBM CreateWindowSurface(fmt=0x%x) -> %p (err=0x%x)\n",
+                         gbm_fmt, g_main_surface, eglGetError());
+            return g_main_surface;
+        }
+    }
+    const EGLint pbuf_attribs[] = {
+        EGL_WIDTH, g_surf_w,
+        EGL_HEIGHT, g_surf_h,
+        EGL_NONE,
+    };
+    g_main_surface = eglCreatePbufferSurface(dpy, config, pbuf_attribs);
+    return g_main_surface;
+}
+
+static SbEglBoolean MatteEglSwapBuffers(SbEglDisplay dpy, SbEglSurface surface) {
+    if (g_use_gbm && surface == g_main_surface && g_gbm_surf && g_on_dmabuf) {
+        static int swap_logged = 0;
+        SbEglBoolean ok = eglSwapBuffers(dpy, surface);
+        if (swap_logged < 3) {
+            std::fprintf(stderr, "[egl] GBM SwapBuffers -> %d (err=0x%x)\n", (int)ok, eglGetError());
+            std::fflush(stderr);
+        }
+        if (!ok) return ok;
+        void* bo = g_gbm.surface_lock_front_buffer(g_gbm_surf);
+        if (!bo) {
+            std::fprintf(stderr, "[egl] gbm_surface_lock_front_buffer returned NULL\n");
+            std::fflush(stderr);
+            return ok;
+        }
+
+        int slot = -1;
+        bool is_new = false;
+        int fd = -1;
+        {
+            std::lock_guard<std::mutex> lk(g_gbm_mu);
+            for (int i = 0; i < 3; ++i) {
+                if (g_gbm_slots[i].bo == bo) {
+                    slot = i;
+                    fd = g_gbm_slots[i].dmabuf_fd;
+                    g_gbm_slots[i].locked = true;
+                    break;
+                }
+            }
+            if (slot < 0) {
+                for (int i = 0; i < 3; ++i) {
+                    if (g_gbm_slots[i].bo == nullptr) {
+                        slot = i;
+                        g_gbm_slots[i].bo = bo;
+                        g_gbm_slots[i].dmabuf_fd = g_gbm.bo_get_fd(bo);
+                        g_gbm_slots[i].locked = true;
+                        fd = g_gbm_slots[i].dmabuf_fd;
+                        is_new = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (slot >= 0 && fd >= 0) {
+            uint32_t fourcc = g_gbm.bo_get_format ? g_gbm.bo_get_format(bo) : MATTE_GBM_FORMAT_ARGB8888;
+            uint64_t modifier = g_gbm.bo_get_modifier ? g_gbm.bo_get_modifier(bo) : 0;
+            uint32_t offset = g_gbm.bo_get_offset ? g_gbm.bo_get_offset(bo, 0) : 0;
+            uint32_t pitch = g_gbm.bo_get_stride(bo);
+            if (swap_logged < 3) {
+                swap_logged++;
+                std::fprintf(stderr, "[egl] GBM dmabuf slot=%d fd=%d fmt=0x%x mod=0x%llx off=%u pitch=%u new=%d\n",
+                             slot, fd, fourcc, (unsigned long long)modifier, offset, pitch, (int)is_new);
+                std::fflush(stderr);
+            }
+            g_swap_count.fetch_add(1);
+            uint64_t seq_before = 0;
+            {
+                std::lock_guard<std::mutex> lk(g_vsync_mu);
+                seq_before = g_vsync_seq;
+            }
+            g_on_dmabuf(g_on_frame_ud, slot, fd, (uint32_t)g_surf_w, (uint32_t)g_surf_h,
+                        fourcc, modifier, offset, pitch, is_new);
+            // Pace Cobalt's render thread to Matte's real display vsync (Event::Frame)
+            // because Mesa GBM has no built-in swap interval / CRTC pacing.
+            std::unique_lock<std::mutex> vlk(g_vsync_mu);
+            g_vsync_cv.wait_for(vlk, std::chrono::milliseconds(20), [&] {
+                return g_vsync_seq != seq_before || g_stop_requested.load();
+            });
+        } else {
+            g_gbm.surface_release_buffer(g_gbm_surf, bo);
+        }
+        return ok;
+    }
+
+    if (surface == g_main_surface && g_surf_w > 0 && g_surf_h > 0 && g_on_frame) {
+        glFinish();
+        static thread_local std::vector<uint8_t> tmp;
+        static thread_local std::vector<uint8_t> flipped;
+        size_t bytes = (size_t)g_surf_w * g_surf_h * 4;
+        if (tmp.size() != bytes) tmp.resize(bytes);
+        if (flipped.size() != bytes) flipped.resize(bytes);
+        glReadPixels(0, 0, g_surf_w, g_surf_h, GL_RGBA, GL_UNSIGNED_BYTE, tmp.data());
+        size_t row_bytes = (size_t)g_surf_w * 4;
+        for (int y = 0; y < g_surf_h; ++y) {
+            std::memcpy(
+                flipped.data() + (size_t)y * row_bytes,
+                tmp.data() + (size_t)(g_surf_h - 1 - y) * row_bytes,
+                row_bytes);
+        }
+        g_swap_count.fetch_add(1);
+        g_on_frame(g_on_frame_ud, flipped.data(), (uint32_t)g_surf_w, (uint32_t)g_surf_h);
+    }
+    return eglSwapBuffers(dpy, surface);
+}
+
+static SbEglBoolean MatteEglCopyBuffers(SbEglDisplay dpy, SbEglSurface s, SbEglNativePixmapType t) {
+    return eglCopyBuffers(dpy, s, (EGLNativePixmapType)t);
+}
+static SbEglSurface MatteEglCreatePixmapSurface(SbEglDisplay dpy, SbEglConfig c, SbEglNativePixmapType p, const SbEglInt32* a) {
+    return eglCreatePixmapSurface(dpy, c, (EGLNativePixmapType)p, a);
+}
+
+static const SbEglInterface g_matte_egl = {
+    &MatteEglChooseConfig,
+    &MatteEglCopyBuffers,
+    &MatteEglCreateContext,
+    &MatteEglCreatePbufferSurface,
+    &MatteEglCreatePixmapSurface,
+    &MatteEglCreateWindowSurface,
+    &eglDestroyContext,
+    &eglDestroySurface,
+    &eglGetConfigAttrib,
+    &eglGetConfigs,
+    &eglGetCurrentDisplay,
+    &eglGetCurrentSurface,
+    &MatteEglGetDisplay,
+    &eglGetError,
+    &eglGetProcAddress,
+    &MatteEglInitialize,
+    &MatteEglMakeCurrent,
+    &eglQueryContext,
+    &eglQueryString,
+    &eglQuerySurface,
+    &MatteEglSwapBuffers,
+    &eglTerminate,
+    &eglWaitGL,
+    &eglWaitNative,
+    &eglBindTexImage,
+    &eglReleaseTexImage,
+    &eglSurfaceAttrib,
+    &eglSwapInterval,
+    &eglBindAPI,
+    &eglQueryAPI,
+    &eglCreatePbufferFromClientBuffer,
+    &eglReleaseThread,
+    &eglWaitClient,
+    &eglGetCurrentContext,
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+    nullptr, nullptr, nullptr, nullptr,
+};
+
+extern "C" {
+const SbEglInterface* SbGetEglInterface() { return &g_matte_egl; }
+
+SbWindow SbWindowCreate(const SbWindowOptions* options) {
+    auto* w = new SbWindowPrivate();
+    w->width = (options && options->size.width > 0) ? options->size.width : (int)g_win_width;
+    w->height = (options && options->size.height > 0) ? options->size.height : (int)g_win_height;
+    g_surf_w = w->width;
+    g_surf_h = w->height;
+    g_active_window = w;
+    return w;
+}
+bool SbWindowDestroy(SbWindow window) {
+    delete window;
+    return true;
+}
+bool SbWindowGetSize(SbWindow window, SbWindowSize* size) {
+    if (!window || !size) return false;
+    size->width = window->width;
+    size->height = window->height;
+    size->video_pixel_ratio = 1.0f;
+    return true;
+}
+void* SbWindowGetPlatformHandle(SbWindow window) { return window; }
+float SbWindowGetDiagonalSizeInInches(SbWindow /*window*/) { return 55.0f; }
+void SbWindowSetDefaultOptions(SbWindowOptions* options) {
+    if (!options) return;
+    std::memset(options, 0, sizeof(*options));
+    options->size.width = (int)g_win_width;
+    options->size.height = (int)g_win_height;
+    options->size.video_pixel_ratio = 1.0f;
+}
+}
+
+// ============================================================================
+// 5. System, Paths, CPU, TimeZone, Threads, File
+// ============================================================================
+extern "C" {
+bool SbSystemGetPath(SbSystemPathId path_id, char* out_path, int path_size) {
+    if (!out_path || path_size <= 0) return false;
+    std::string p;
+    switch (path_id) {
+        case kSbSystemPathContentDirectory: p = g_content_dir; break;
+        case kSbSystemPathCacheDirectory: p = g_cache_dir; break;
+        case kSbSystemPathStorageDirectory: p = g_storage_dir; break;
+        case kSbSystemPathDebugOutputDirectory: p = "/tmp"; break;
+        case kSbSystemPathTempDirectory: p = "/tmp"; break;
+        case kSbSystemPathFontDirectory: p = g_font_dir; break;
+        case kSbSystemPathFontConfigurationDirectory: p = g_font_cfg_dir; break;
+        case kSbSystemPathExecutableFile: p = "/app/bin/matte-cobalt"; break;
+        default: return false;
+    }
+    if ((int)p.size() >= path_size) return false;
+    std::memcpy(out_path, p.c_str(), p.size() + 1);
+    return true;
+}
+
+bool SbSystemGetProperty(SbSystemPropertyId property_id, char* out_value, int value_length) {
+    if (!out_value || value_length <= 0) return false;
+    const char* v = nullptr;
+    switch (property_id) {
+        case kSbSystemPropertyFriendlyName: v = "Matte TV"; break;
+        case kSbSystemPropertyPlatformName: v = "Linux; x86_64"; break;
+        case kSbSystemPropertyBrandName: v = "Matte"; break;
+        case kSbSystemPropertyModelName: v = "MatteBox"; break;
+        case kSbSystemPropertySystemIntegratorName: v = "Matte"; break;
+        case kSbSystemPropertyFirmwareVersion: v = "0.1.0"; break;
+        case kSbSystemPropertyModelYear: v = "2026"; break;
+        case kSbSystemPropertyChipsetModelNumber: v = "x86_64"; break;
+        default: return false;
+    }
+    if ((int)std::strlen(v) >= value_length) return false;
+    std::strcpy(out_value, v);
+    return true;
+}
+
+const char* SbSystemGetLocaleId() { return "en-US"; }
+int SbSystemGetNumberOfProcessors() { return (int)sysconf(_SC_NPROCESSORS_ONLN); }
+int64_t SbSystemGetTotalCPUMemory() {
+    struct sysinfo info;
+    if (sysinfo(&info) == 0) return (int64_t)info.totalram * info.mem_unit;
+    return 2LL * 1024 * 1024 * 1024;
+}
+int64_t SbSystemGetUsedCPUMemory() {
+    struct sysinfo info;
+    if (sysinfo(&info) == 0) return (int64_t)(info.totalram - info.freeram) * info.mem_unit;
+    return 256LL * 1024 * 1024;
+}
+int64_t SbSystemGetTotalGPUMemory() { return 512LL * 1024 * 1024; }
+int64_t SbSystemGetUsedGPUMemory() { return 0; }
+bool SbSystemHasCapability(SbSystemCapabilityId /*id*/) { return false; }
+void SbSystemHideSplashScreen() {}
+bool SbSystemNetworkIsDisconnected() { return false; }
+void SbSystemRequestConceal() {}
+void SbSystemRequestFreeze() {}
+void SbSystemRequestStop(int /*error_level*/) { g_stop_requested.store(true); }
+bool SbSystemSupportsResume() { return false; }
+void SbSystemBreakIntoDebugger() {
+    std::fprintf(stderr, "[sb] SbSystemBreakIntoDebugger() called! eglErr=0x%x glErr=0x%x\n",
+                 eglGetError(), glGetError());
+    void* bt[16];
+    int n = backtrace(bt, 16);
+    for (int i = 0; i < n; ++i) {
+        Dl_info info{};
+        if (dladdr(bt[i], &info) && info.dli_fname) {
+            std::fprintf(stderr, "  #%d %s (%s+0x%lx) [%p]\n", i, info.dli_fname,
+                         info.dli_sname ? info.dli_sname : "?",
+                         (unsigned long)((uintptr_t)bt[i] - (uintptr_t)info.dli_fbase), bt[i]);
+        } else {
+            std::fprintf(stderr, "  #%d [%p]\n", i, bt[i]);
+        }
+    }
+    std::fflush(stderr);
+    std::abort();
+}
+SbSystemError SbSystemGetLastError() { return errno; }
+void SbSystemClearLastError() { errno = 0; }
+int SbSystemGetErrorString(SbSystemError error, char* out_string, int string_length) {
+    if (!out_string || string_length <= 0) return 0;
+    const char* s = std::strerror(error);
+    int n = std::snprintf(out_string, string_length, "%s", s ? s : "unknown");
+    return n > 0 ? std::min(n, string_length - 1) : 0;
+}
+void SbSystemGetRandomData(void* out_buffer, int buffer_size) {
+    if (!out_buffer || buffer_size <= 0) return;
+    ssize_t r = getrandom(out_buffer, buffer_size, 0);
+    (void)r;
+}
+uint64_t SbSystemGetRandomUInt64() {
+    uint64_t v = 0;
+    SbSystemGetRandomData(&v, sizeof(v));
+    return v;
+}
+int SbSystemGetStack(void** /*out_stack*/, int /*stack_size*/) { return 0; }
+bool SbSystemSymbolize(const void* /*address*/, char* /*out_buffer*/, int /*buffer_size*/) { return false; }
+const void* SbSystemGetExtension(const char* /*name*/) { return nullptr; }
+bool SbSystemRaisePlatformError(SbSystemPlatformErrorType /*type*/, SbSystemPlatformErrorCallback /*cb*/, void* /*ud*/) { return false; }
+bool SbSystemSignWithCertificationSecretKey(const uint8_t* /*msg*/, size_t /*len*/, uint8_t* /*digest*/, size_t /*dlen*/) { return false; }
+
+bool SbCPUFeaturesGet(SbCPUFeatures* features) {
+    if (!features) return false;
+    std::memset(features, 0, sizeof(*features));
+    features->architecture = kSbCPUFeaturesArchitectureX86_64;
+    features->x86.vendor = "GenuineIntel";
+    features->x86.has_cmov = true;
+    features->x86.has_mmx = true;
+    features->x86.has_sse = true;
+    features->x86.has_sse2 = true;
+    features->x86.has_tsc = true;
+    features->x86.has_sse3 = true;
+    features->x86.has_ssse3 = true;
+    features->x86.has_sse41 = true;
+    features->x86.has_sse42 = true;
+    features->x86.has_popcnt = true;
+    return true;
+}
+
+SbTimeZone SbTimeZoneGetCurrent() { return 0; }
+const char* SbTimeZoneGetName() { return "UTC"; }
+
+SbThreadId SbThreadGetId() { return (SbThreadId)syscall(SYS_gettid); }
+bool SbThreadSetPriority(SbThreadPriority /*p*/) { return false; }
+bool SbThreadContextGetPointer(SbThreadContext /*ctx*/, SbThreadContextProperty /*prop*/, void** /*out*/) { return false; }
+SbThreadSampler SbThreadSamplerCreate(pthread_t /*thread*/) { return kSbThreadSamplerInvalid; }
+void SbThreadSamplerDestroy(SbThreadSampler /*s*/) {}
+SbThreadContext SbThreadSamplerFreeze(SbThreadSampler /*s*/) { return kSbThreadContextInvalid; }
+bool SbThreadSamplerThaw(SbThreadSampler /*s*/) { return false; }
+
+bool SbFileAtomicReplace(const char* path, const char* data, int64_t data_size) {
+    if (!path || (!data && data_size > 0)) return false;
+    std::string tmp = std::string(path) + ".tmp";
+    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+    int64_t written = 0;
+    while (written < data_size) {
+        ssize_t n = write(fd, data + written, data_size - written);
+        if (n <= 0) { close(fd); unlink(tmp.c_str()); return false; }
+        written += n;
+    }
+    fsync(fd);
+    close(fd);
+    return rename(tmp.c_str(), path) == 0;
+}
+}
+
+// ============================================================================
+// 6. File-backed SbStorage
+// ============================================================================
+struct SbStorageRecordPrivate {
+    std::string path;
+    int fd;
+};
+
+static std::string storage_path_for(const char* name) {
+    mkdir(g_storage_dir.c_str(), 0755);
+    return g_storage_dir + "/" + (name && name[0] ? name : "default") + ".bin";
+}
+
+extern "C" {
+SbStorageRecord SbStorageOpenRecord(const char* name) {
+    std::string p = storage_path_for(name);
+    int fd = open(p.c_str(), O_RDWR | O_CREAT, 0644);
+    if (fd < 0) return kSbStorageInvalidRecord;
+    return new SbStorageRecordPrivate{p, fd};
+}
+bool SbStorageCloseRecord(SbStorageRecord record) {
+    if (!SbStorageIsValidRecord(record)) return false;
+    close(record->fd);
+    delete record;
+    return true;
+}
+bool SbStorageDeleteRecord(const char* name) {
+    return unlink(storage_path_for(name).c_str()) == 0;
+}
+int64_t SbStorageGetRecordSize(SbStorageRecord record) {
+    if (!SbStorageIsValidRecord(record)) return -1;
+    struct stat st;
+    if (fstat(record->fd, &st) != 0) return -1;
+    return st.st_size;
+}
+int64_t SbStorageReadRecord(SbStorageRecord record, char* out_data, int64_t data_size) {
+    if (!SbStorageIsValidRecord(record) || !out_data || data_size < 0) return -1;
+    lseek(record->fd, 0, SEEK_SET);
+    return read(record->fd, out_data, data_size);
+}
+bool SbStorageWriteRecord(SbStorageRecord record, const char* data, int64_t data_size) {
+    if (!SbStorageIsValidRecord(record) || data_size < 0) return false;
+    if (ftruncate(record->fd, 0) != 0) return false;
+    lseek(record->fd, 0, SEEK_SET);
+    int64_t w = 0;
+    while (w < data_size) {
+        ssize_t n = write(record->fd, data + w, data_size - w);
+        if (n <= 0) return false;
+        w += n;
+    }
+    return true;
+}
+}
+
+// ============================================================================
+// 7. POSIX SbSocket + epoll SbSocketWaiter
+// ============================================================================
+struct SbSocketPrivate {
+    int fd;
+    SbSocketAddressType addr_type;
+    SbSocketProtocol protocol;
+    SbSocketError last_error;
+};
+
+static SbSocketError map_errno(int e) {
+    switch (e) {
+        case 0: return kSbSocketOk;
+        case EAGAIN:
+#if EWOULDBLOCK != EAGAIN
+        case EWOULDBLOCK:
+#endif
+        case EINPROGRESS: return kSbSocketPending;
+        case ECONNRESET:
+        case EPIPE: return kSbSocketErrorConnectionReset;
+        default: return kSbSocketErrorFailed;
+    }
+}
+
+static bool sb_to_sockaddr(const SbSocketAddress* sb, struct sockaddr_storage* out, socklen_t* len) {
+    std::memset(out, 0, sizeof(*out));
+    if (sb->type == kSbSocketAddressTypeIpv4) {
+        auto* a = reinterpret_cast<struct sockaddr_in*>(out);
+        a->sin_family = AF_INET;
+        a->sin_port = htons((uint16_t)sb->port);
+        std::memcpy(&a->sin_addr, sb->address, 4);
+        *len = sizeof(*a);
+        return true;
+    }
+    if (sb->type == kSbSocketAddressTypeIpv6) {
+        auto* a = reinterpret_cast<struct sockaddr_in6*>(out);
+        a->sin6_family = AF_INET6;
+        a->sin6_port = htons((uint16_t)sb->port);
+        std::memcpy(&a->sin6_addr, sb->address, 16);
+        *len = sizeof(*a);
+        return true;
+    }
+    return false;
+}
+
+static bool sockaddr_to_sb(const struct sockaddr* sa, SbSocketAddress* out) {
+    std::memset(out, 0, sizeof(*out));
+    if (sa->sa_family == AF_INET) {
+        auto* a = reinterpret_cast<const struct sockaddr_in*>(sa);
+        out->type = kSbSocketAddressTypeIpv4;
+        out->port = ntohs(a->sin_port);
+        std::memcpy(out->address, &a->sin_addr, 4);
+        return true;
+    }
+    if (sa->sa_family == AF_INET6) {
+        auto* a = reinterpret_cast<const struct sockaddr_in6*>(sa);
+        out->type = kSbSocketAddressTypeIpv6;
+        out->port = ntohs(a->sin6_port);
+        std::memcpy(out->address, &a->sin6_addr, 16);
+        return true;
+    }
+    return false;
+}
+
+extern "C" {
+SbSocket SbSocketCreate(SbSocketAddressType address_type, SbSocketProtocol protocol) {
+    int domain = (address_type == kSbSocketAddressTypeIpv6) ? AF_INET6 : AF_INET;
+    int type = (protocol == kSbSocketProtocolUdp) ? SOCK_DGRAM : SOCK_STREAM;
+    int fd = socket(domain, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    if (fd < 0) return kSbSocketInvalid;
+    return new SbSocketPrivate{fd, address_type, protocol, kSbSocketOk};
+}
+bool SbSocketDestroy(SbSocket s) {
+    if (!SbSocketIsValid(s)) return false;
+    close(s->fd);
+    delete s;
+    return true;
+}
+SbSocketError SbSocketConnect(SbSocket s, const SbSocketAddress* address) {
+    if (!SbSocketIsValid(s) || !address) return kSbSocketErrorFailed;
+    struct sockaddr_storage ss;
+    socklen_t len = 0;
+    if (!sb_to_sockaddr(address, &ss, &len)) return kSbSocketErrorFailed;
+    int r = connect(s->fd, reinterpret_cast<struct sockaddr*>(&ss), len);
+    s->last_error = (r == 0) ? kSbSocketOk : map_errno(errno);
+    return s->last_error;
+}
+SbSocketError SbSocketBind(SbSocket s, const SbSocketAddress* local_address) {
+    if (!SbSocketIsValid(s) || !local_address) return kSbSocketErrorFailed;
+    struct sockaddr_storage ss;
+    socklen_t len = 0;
+    if (!sb_to_sockaddr(local_address, &ss, &len)) return kSbSocketErrorFailed;
+    int r = bind(s->fd, reinterpret_cast<struct sockaddr*>(&ss), len);
+    s->last_error = (r == 0) ? kSbSocketOk : map_errno(errno);
+    return s->last_error;
+}
+SbSocketError SbSocketListen(SbSocket s) {
+    if (!SbSocketIsValid(s)) return kSbSocketErrorFailed;
+    int r = listen(s->fd, SOMAXCONN);
+    s->last_error = (r == 0) ? kSbSocketOk : map_errno(errno);
+    return s->last_error;
+}
+SbSocket SbSocketAccept(SbSocket s) {
+    if (!SbSocketIsValid(s)) return kSbSocketInvalid;
+    int fd = accept4(s->fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+    if (fd < 0) { s->last_error = map_errno(errno); return kSbSocketInvalid; }
+    s->last_error = kSbSocketOk;
+    return new SbSocketPrivate{fd, s->addr_type, s->protocol, kSbSocketOk};
+}
+bool SbSocketIsConnected(SbSocket s) {
+    if (!SbSocketIsValid(s)) return false;
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+    return getpeername(s->fd, reinterpret_cast<struct sockaddr*>(&ss), &len) == 0;
+}
+bool SbSocketIsConnectedAndIdle(SbSocket s) {
+    if (!SbSocketIsConnected(s)) return false;
+    char c;
+    ssize_t r = recv(s->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    return r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+}
+SbSocketError SbSocketGetLastError(SbSocket s) {
+    return SbSocketIsValid(s) ? s->last_error : kSbSocketErrorFailed;
+}
+bool SbSocketGetLocalAddress(SbSocket s, SbSocketAddress* out) {
+    if (!SbSocketIsValid(s) || !out) return false;
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+    if (getsockname(s->fd, reinterpret_cast<struct sockaddr*>(&ss), &len) != 0) return false;
+    return sockaddr_to_sb(reinterpret_cast<struct sockaddr*>(&ss), out);
+}
+bool SbSocketGetInterfaceAddress(const SbSocketAddress* /*dest*/, SbSocketAddress* out_addr, SbSocketAddress* out_mask) {
+    struct ifaddrs* ifa = nullptr;
+    if (getifaddrs(&ifa) != 0) return false;
+    bool found = false;
+    for (auto* p = ifa; p; p = p->ifa_next) {
+        if (!p->ifa_addr || (p->ifa_flags & IFF_LOOPBACK)) continue;
+        if (p->ifa_addr->sa_family == AF_INET) {
+            if (out_addr) sockaddr_to_sb(p->ifa_addr, out_addr);
+            if (out_mask && p->ifa_netmask) sockaddr_to_sb(p->ifa_netmask, out_mask);
+            found = true;
+            break;
+        }
+    }
+    freeifaddrs(ifa);
+    return found;
+}
+int SbSocketReceiveFrom(SbSocket s, char* out_data, int data_size, SbSocketAddress* out_source) {
+    if (!SbSocketIsValid(s) || !out_data) return -1;
+    struct sockaddr_storage ss;
+    socklen_t len = sizeof(ss);
+    ssize_t r = recvfrom(s->fd, out_data, data_size, 0,
+                         out_source ? reinterpret_cast<struct sockaddr*>(&ss) : nullptr,
+                         out_source ? &len : nullptr);
+    if (r < 0) { s->last_error = map_errno(errno); return -1; }
+    s->last_error = kSbSocketOk;
+    if (out_source && len > 0) sockaddr_to_sb(reinterpret_cast<struct sockaddr*>(&ss), out_source);
+    return (int)r;
+}
+int SbSocketSendTo(SbSocket s, const char* data, int data_size, const SbSocketAddress* dest) {
+    if (!SbSocketIsValid(s) || !data) return -1;
+    struct sockaddr_storage ss;
+    socklen_t len = 0;
+    const struct sockaddr* sa = nullptr;
+    if (dest && sb_to_sockaddr(dest, &ss, &len)) sa = reinterpret_cast<struct sockaddr*>(&ss);
+    ssize_t r = sendto(s->fd, data, data_size, MSG_NOSIGNAL, sa, len);
+    if (r < 0) { s->last_error = map_errno(errno); return -1; }
+    s->last_error = kSbSocketOk;
+    return (int)r;
+}
+bool SbSocketIsIpv6Supported() { return true; }
+bool SbSocketSetBroadcast(SbSocket s, bool v) { int x = v ? 1 : 0; return setsockopt(s->fd, SOL_SOCKET, SO_BROADCAST, &x, sizeof(x)) == 0; }
+bool SbSocketSetReuseAddress(SbSocket s, bool v) { int x = v ? 1 : 0; return setsockopt(s->fd, SOL_SOCKET, SO_REUSEADDR, &x, sizeof(x)) == 0; }
+bool SbSocketSetReceiveBufferSize(SbSocket s, int32_t sz) { return setsockopt(s->fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) == 0; }
+bool SbSocketSetSendBufferSize(SbSocket s, int32_t sz) { return setsockopt(s->fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0; }
+bool SbSocketSetTcpKeepAlive(SbSocket s, bool v, int64_t /*period*/) { int x = v ? 1 : 0; return setsockopt(s->fd, SOL_SOCKET, SO_KEEPALIVE, &x, sizeof(x)) == 0; }
+bool SbSocketSetTcpNoDelay(SbSocket s, bool v) { int x = v ? 1 : 0; return setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &x, sizeof(x)) == 0; }
+bool SbSocketSetTcpWindowScaling(SbSocket /*s*/, bool /*v*/) { return true; }
+bool SbSocketJoinMulticastGroup(SbSocket /*s*/, const SbSocketAddress* /*a*/) { return false; }
+}
+
+// epoll-based SbSocketWaiter
+struct WaiterEntry {
+    SbSocket socket;
+    void* context;
+    SbSocketWaiterCallback callback;
+    int interests;
+    bool persistent;
+};
+struct SbSocketWaiterPrivate {
+    int epfd;
+    int wakefd;
+    std::unordered_map<int, WaiterEntry> entries;
+};
+
+extern "C" {
+SbSocketWaiter SbSocketWaiterCreate() {
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    int wf = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (ep < 0 || wf < 0) { if (ep >= 0) close(ep); if (wf >= 0) close(wf); return kSbSocketWaiterInvalid; }
+    struct epoll_event ev{};
+    ev.events = EPOLLIN;
+    ev.data.fd = wf;
+    epoll_ctl(ep, EPOLL_CTL_ADD, wf, &ev);
+    return new SbSocketWaiterPrivate{ep, wf, {}};
+}
+bool SbSocketWaiterDestroy(SbSocketWaiter w) {
+    if (!SbSocketWaiterIsValid(w)) return false;
+    close(w->wakefd);
+    close(w->epfd);
+    delete w;
+    return true;
+}
+bool SbSocketWaiterAdd(SbSocketWaiter w, SbSocket s, void* ctx, SbSocketWaiterCallback cb, int interests, bool persistent) {
+    if (!SbSocketWaiterIsValid(w) || !SbSocketIsValid(s) || !cb) return false;
+    if (w->entries.count(s->fd)) return false;
+    struct epoll_event ev{};
+    if (interests & kSbSocketWaiterInterestRead) ev.events |= EPOLLIN;
+    if (interests & kSbSocketWaiterInterestWrite) ev.events |= EPOLLOUT;
+    ev.data.fd = s->fd;
+    if (epoll_ctl(w->epfd, EPOLL_CTL_ADD, s->fd, &ev) != 0) return false;
+    w->entries[s->fd] = {s, ctx, cb, interests, persistent};
+    return true;
+}
+bool SbSocketWaiterRemove(SbSocketWaiter w, SbSocket s) {
+    if (!SbSocketWaiterIsValid(w) || !SbSocketIsValid(s)) return false;
+    auto it = w->entries.find(s->fd);
+    if (it == w->entries.end()) return false;
+    epoll_ctl(w->epfd, EPOLL_CTL_DEL, s->fd, nullptr);
+    w->entries.erase(it);
+    return true;
+}
+void SbSocketWaiterWakeUp(SbSocketWaiter w) {
+    if (!SbSocketWaiterIsValid(w)) return;
+    uint64_t one = 1;
+    ssize_t r = write(w->wakefd, &one, sizeof(one));
+    (void)r;
+}
+SbSocketWaiterResult SbSocketWaiterWaitTimed(SbSocketWaiter w, int64_t duration_us) {
+    if (!SbSocketWaiterIsValid(w)) return kSbSocketWaiterResultInvalid;
+    int timeout_ms = (duration_us < 0) ? -1 : (int)(duration_us / 1000);
+    struct epoll_event evs[32];
+    int n = epoll_wait(w->epfd, evs, 32, timeout_ms);
+    if (n <= 0) return kSbSocketWaiterResultTimedOut;
+    bool woke = false;
+    for (int i = 0; i < n; ++i) {
+        int fd = evs[i].data.fd;
+        if (fd == w->wakefd) {
+            uint64_t v;
+            ssize_t r = read(w->wakefd, &v, sizeof(v));
+            (void)r;
+            woke = true;
+            continue;
+        }
+        auto it = w->entries.find(fd);
+        if (it == w->entries.end()) continue;
+        WaiterEntry ent = it->second;
+        int ready = 0;
+        if (evs[i].events & (EPOLLIN | EPOLLERR | EPOLLHUP)) ready |= kSbSocketWaiterInterestRead;
+        if (evs[i].events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) ready |= kSbSocketWaiterInterestWrite;
+        ready &= ent.interests;
+        if (!ent.persistent) {
+            epoll_ctl(w->epfd, EPOLL_CTL_DEL, fd, nullptr);
+            w->entries.erase(it);
+        }
+        if (ready) ent.callback(w, ent.socket, ent.context, ready);
+    }
+    return woke ? kSbSocketWaiterResultWokenUp : kSbSocketWaiterResultTimedOut;
+}
+void SbSocketWaiterWait(SbSocketWaiter w) {
+    while (SbSocketWaiterWaitTimed(w, -1) != kSbSocketWaiterResultWokenUp) {}
+}
+}
+
+// ============================================================================
+// 8. Stubs: AudioSink / DRM / Mic / Speech (SbPlayer + SbDecodeTarget in sb_player.cpp)
+// ============================================================================
+extern "C" {
+SbAudioSink SbAudioSinkCreate(int, int, SbMediaAudioSampleType, SbMediaAudioFrameStorageType, SbAudioSinkFrameBuffers, int, SbAudioSinkUpdateSourceStatusFunc, SbAudioSinkConsumeFramesFunc, void*) { return kSbAudioSinkInvalid; }
+void SbAudioSinkDestroy(SbAudioSink) {}
+int SbAudioSinkGetMaxChannels() { return 2; }
+int SbAudioSinkGetMinBufferSizeInFrames(int, SbMediaAudioSampleType, int) { return 1024; }
+int SbAudioSinkGetNearestSupportedSampleFrequency(int f) { return f > 0 ? f : 48000; }
+bool SbAudioSinkIsAudioSampleTypeSupported(SbMediaAudioSampleType t) { return t == kSbMediaAudioSampleTypeInt16Deprecated || t == kSbMediaAudioSampleTypeFloat32; }
+bool SbAudioSinkIsValid(SbAudioSink s) { return s != kSbAudioSinkInvalid; }
+
+SbDrmSystem SbDrmCreateSystem(const char*, void*, SbDrmSessionUpdateRequestFunc, SbDrmSessionUpdatedFunc, SbDrmSessionKeyStatusesChangedFunc, SbDrmServerCertificateUpdatedFunc, SbDrmSessionClosedFunc) { return kSbDrmSystemInvalid; }
+void SbDrmDestroySystem(SbDrmSystem) {}
+void SbDrmCloseSession(SbDrmSystem, const void*, int) {}
+void SbDrmGenerateSessionUpdateRequest(SbDrmSystem, int, const char*, const void*, int) {}
+const void* SbDrmGetMetrics(SbDrmSystem, int* sz) { if (sz) *sz = 0; return nullptr; }
+bool SbDrmIsServerCertificateUpdatable(SbDrmSystem) { return false; }
+void SbDrmUpdateServerCertificate(SbDrmSystem, int, const void*, int) {}
+void SbDrmUpdateSession(SbDrmSystem, int, const void*, int, const void*, int) {}
+
+SbMicrophone SbMicrophoneCreate(SbMicrophoneId, int, int) { return kSbMicrophoneInvalid; }
+void SbMicrophoneDestroy(SbMicrophone) {}
+int SbMicrophoneGetAvailable(SbMicrophoneInfo*, int) { return 0; }
+bool SbMicrophoneIsSampleRateSupported(SbMicrophoneId, int) { return false; }
+bool SbMicrophoneOpen(SbMicrophone) { return false; }
+bool SbMicrophoneClose(SbMicrophone) { return false; }
+int SbMicrophoneRead(SbMicrophone, void*, int) { return -1; }
+
+void SbSpeechSynthesisCancel() {}
+bool SbSpeechSynthesisIsSupported() { return false; }
+void SbSpeechSynthesisSpeak(const char*) {}
+}
+
+// ============================================================================
+// 9. Public C Bridge for Rust host (matte_cobalt_bridge.h)
+// ============================================================================
+extern "C" {
+bool matte_cobalt_start(const CobaltConfig* cfg) {
+    if (!cfg || !cfg->lib_path || !cfg->url) return false;
+    g_content_dir = cfg->content_dir ? cfg->content_dir : "";
+    g_font_dir = cfg->font_dir ? cfg->font_dir : "";
+    g_font_cfg_dir = cfg->font_cfg_dir ? cfg->font_cfg_dir : "";
+    g_cache_dir = cfg->cache_dir ? cfg->cache_dir : "/tmp/cobalt-cache";
+    g_storage_dir = cfg->storage_dir ? cfg->storage_dir : "/tmp/cobalt-storage";
+    g_render_node = cfg->render_node ? cfg->render_node : "";
+    g_win_width = cfg->width ? cfg->width : 1920;
+    g_win_height = cfg->height ? cfg->height : 1080;
+    g_on_frame = cfg->on_frame;
+    g_on_dmabuf = cfg->on_dmabuf;
+    g_on_frame_ud = cfg->user_data;
+    g_stop_requested.store(false);
+
+    if (!g_render_node.empty()) {
+        init_gbm();
+    }
+
+    mkdir(g_cache_dir.c_str(), 0755);
+    mkdir(g_storage_dir.c_str(), 0755);
+
+    // RTLD_DEEPBIND ensures libcobalt.so resolves its own statically-linked
+    // libraries (FreeType/HarfBuzz/Brotli/XML) internally instead of being
+    // interposed by host/FFmpeg libraries in the global symbol table.
+    g_cobalt_dl = dlopen(cfg->lib_path, RTLD_NOW | RTLD_LOCAL | RTLD_DEEPBIND);
+    if (!g_cobalt_dl) {
+        std::fprintf(stderr, "[matte-cobalt] dlopen(%s) failed: %s\n", cfg->lib_path, dlerror());
+        return false;
+    }
+    g_cobalt_event_handle = reinterpret_cast<void (*)(const SbEvent*)>(
+        dlsym(g_cobalt_dl, "SbEventHandle"));
+    if (!g_cobalt_event_handle) {
+        std::fprintf(stderr, "[matte-cobalt] SbEventHandle not found\n");
+        return false;
+    }
+
+    static std::string s_url_arg;
+    s_url_arg = std::string("--url=") + cfg->url;
+    const char* argv[] = {"cobalt", s_url_arg.c_str(), nullptr};
+    SbEventStartData start_data{};
+    start_data.argument_count = 2;
+    start_data.argument_values = const_cast<char**>(argv);
+    start_data.link = nullptr;
+
+    SbEvent ev{};
+    ev.type = kSbEventTypeStart;
+    ev.timestamp = now_mono_us();
+    ev.data = &start_data;
+    g_cobalt_event_handle(&ev);
+    return true;
+}
+
+void matte_cobalt_pump_ms(int duration_ms) {
+    matte_pump_events_for_ms(duration_ms);
+}
+
+void matte_cobalt_send_key(int sb_key) {
+    if (!g_cobalt_event_handle || !SbWindowIsValid(g_active_window)) return;
+    for (SbInputEventType t : {kSbInputEventTypePress, kSbInputEventTypeUnpress}) {
+        SbInputData data{};
+        data.window = g_active_window;
+        data.type = t;
+        data.device_type = kSbInputDeviceTypeRemote;
+        data.device_id = 1;
+        data.key = static_cast<SbKey>(sb_key);
+        data.key_location = kSbKeyLocationUnspecified;
+        SbEvent ev{};
+        ev.type = kSbEventTypeInput;
+        ev.timestamp = now_mono_us();
+        ev.data = &data;
+        g_cobalt_event_handle(&ev);
+    }
+}
+
+void matte_cobalt_release_buffer(int buffer_index) {
+    if (!g_use_gbm || !g_gbm_surf || buffer_index < 0 || buffer_index >= 3) return;
+    void* bo = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_gbm_mu);
+        if (g_gbm_slots[buffer_index].locked && g_gbm_slots[buffer_index].bo) {
+            bo = g_gbm_slots[buffer_index].bo;
+            g_gbm_slots[buffer_index].locked = false;
+        }
+    }
+    if (bo) {
+        g_gbm.surface_release_buffer(g_gbm_surf, bo);
+    }
+}
+
+void matte_cobalt_on_vsync(void) {
+    {
+        std::lock_guard<std::mutex> lk(g_vsync_mu);
+        g_vsync_seq++;
+    }
+    g_vsync_cv.notify_all();
+}
+
+void matte_cobalt_stop(void) {
+    if (g_cobalt_event_handle) {
+        SbEvent ev{};
+        ev.type = kSbEventTypeStop;
+        ev.timestamp = now_mono_us();
+        g_cobalt_event_handle(&ev);
+    }
+    g_stop_requested.store(true);
+    g_vsync_cv.notify_all();
+}
+
+bool matte_cobalt_stop_requested(void) {
+    return g_stop_requested.load();
+}
+}

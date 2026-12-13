@@ -1,0 +1,20 @@
+[package]
+name = "matte-cobalt"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+license = "GPL-3.0-or-later"
+description = "Minimal Google Cobalt 25 Evergreen runner for Matte (YouTube TV)"
+
+[dependencies]
+matte-sdk = { path = "../tvos/src/lib/sdk" }
+
+[build-dependencies]
+cc = "1.2"
+pkg-config = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
