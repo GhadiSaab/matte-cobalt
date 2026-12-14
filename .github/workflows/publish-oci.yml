@@ -40,8 +40,9 @@ jobs:
           REPO="ghcr.io/${{ github.repository_owner }}/matte-cobalt"
           REPO="${REPO,,}"
           VER="${{ inputs.app_version }}"
-          SIG_TAG=$(jq -r '.manifests[] | .annotations["org.opencontainers.image.ref.name"] | select(endswith(".sig"))' /tmp/oci/index.json)
-          echo "Pushing $VER and $SIG_TAG to $REPO"
+          jq -er '.manifests[].annotations["org.opencontainers.image.ref.name"] | select(endswith(".sig"))' /tmp/oci/index.json > /tmp/signatures
+          while read -r sig; do
+            oras cp --from-oci-layout "/tmp/oci:${sig}" "${REPO}:${sig}"
+          done < /tmp/signatures
           oras cp --from-oci-layout "/tmp/oci:${VER}" "${REPO}:${VER}"
-          oras cp --from-oci-layout "/tmp/oci:${SIG_TAG}" "${REPO}:${SIG_TAG}"
           oras tag "${REPO}:${VER}" latest

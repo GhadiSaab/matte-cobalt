@@ -1,9 +1,10 @@
-use matte_sdk::{App, Event, Rect};
+mod render;
+use matte_sdk::{App, Event, Rect, Waker};
 use std::ffi::{c_char, c_int, c_void, CString};
-use std::os::fd::BorrowedFd;
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 const SB_KEY_RETURN: c_int = 0x0D;
 const SB_KEY_ESCAPE: c_int = 0x1B;
@@ -12,8 +13,8 @@ const SB_KEY_UP: c_int = 0x26;
 const SB_KEY_RIGHT: c_int = 0x27;
 const SB_KEY_DOWN: c_int = 0x28;
 const SB_KEY_MEDIA_PLAY_PAUSE: c_int = 0xB3;
-const SB_KEY_MEDIA_NEXT: c_int = 0xB0;
-const SB_KEY_MEDIA_PREV: c_int = 0xB1;
+const SB_KEY_MEDIA_FAST_FORWARD: c_int = 0xE4;
+const SB_KEY_MEDIA_REWIND: c_int = 0xE3;
 
 type CobaltFrameCallback =
     extern "C" fn(user_data: *mut c_void, rgba: *const u8, width: u32, height: u32);
@@ -31,6 +32,33 @@ type CobaltDmabufCallback = extern "C" fn(
     is_new: bool,
 );
 
+/// Prototype (poc/punch-out): what the player asks of Matte's player.
+type CobaltStreamCallback = extern "C" fn(
+    user_data: *mut c_void,
+    op: c_int,
+    video_fd: c_int,
+    audio_fd: c_int,
+    audio_offset_ms: i64,
+);
+
+const MATTE_STREAM_OPEN: c_int = 0;
+const MATTE_STREAM_PLAY: c_int = 1;
+const MATTE_STREAM_PAUSE: c_int = 2;
+const MATTE_STREAM_CLOSE: c_int = 3;
+const MATTE_STREAM_EVENT_PROGRESS: c_int = 0;
+const MATTE_STREAM_EVENT_ENDED: c_int = 1;
+
+enum StreamCmd {
+    Open {
+        video: Option<OwnedFd>,
+        audio: Option<OwnedFd>,
+        audio_offset_ms: i64,
+    },
+    Play,
+    Pause,
+    Close,
+}
+
 #[repr(C)]
 struct CobaltConfig {
     lib_path: *const c_char,
@@ -43,23 +71,48 @@ struct CobaltConfig {
     render_node: *const c_char,
     width: u32,
     height: u32,
+    video_pixel_ratio: f32,
+    pi3: bool,
+    wake: extern "C" fn(),
     on_frame: Option<CobaltFrameCallback>,
     on_dmabuf: Option<CobaltDmabufCallback>,
+    on_stream: Option<CobaltStreamCallback>,
+    on_bounds: extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int),
     user_data: *mut c_void,
 }
 
 extern "C" {
     fn matte_cobalt_start(cfg: *const CobaltConfig) -> bool;
-    fn matte_cobalt_pump_ms(duration_ms: c_int);
+    fn matte_cobalt_dispatch() -> u64;
+    fn matte_cobalt_visibility(visible: bool, suspended: bool);
     fn matte_cobalt_send_key(sb_key: c_int);
     fn matte_cobalt_release_buffer(buffer_index: c_int);
     fn matte_cobalt_on_vsync();
     fn matte_cobalt_stop();
     fn matte_cobalt_stop_requested() -> bool;
+    fn matte_cobalt_stream_event(
+        kind: c_int,
+        position_ms: i64,
+        paused: bool,
+        finished: bool,
+        dropped: i64,
+        error: *const c_char,
+    );
+}
+
+// Evergreen and the pipe writers may call back from worker threads until process exit.
+static WAKER: OnceLock<Waker> = OnceLock::new();
+static FRAMES: OnceLock<Mutex<FrameBuf>> = OnceLock::new();
+extern "C" fn wake() {
+    if let Some(w) = WAKER.get() {
+        w.wake();
+    }
 }
 
 struct PendingDmabuf {
+    rendered: Instant,
     buffer_index: usize,
+    submitted: bool,
     dmabuf_fd: c_int,
     width: u32,
     height: u32,
@@ -67,7 +120,15 @@ struct PendingDmabuf {
     modifier: u64,
     offset: u32,
     pitch: u32,
-    is_new: bool,
+}
+
+impl Drop for PendingDmabuf {
+    fn drop(&mut self) {
+        // Once committed, only the shell's Released event can return the slot.
+        if !self.submitted {
+            unsafe { matte_cobalt_release_buffer(self.buffer_index as c_int) };
+        }
+    }
 }
 
 struct FrameBuf {
@@ -75,15 +136,15 @@ struct FrameBuf {
     width: u32,
     height: u32,
     dirty: bool,
+    attached: [bool; 3],
+    superseded: u64,
     pending_dmabuf: Option<PendingDmabuf>,
+    /// The player's requests, for the main loop (which owns the App).
+    stream: Vec<StreamCmd>,
+    bounds: Option<Rect>,
 }
 
-extern "C" fn on_cobalt_frame(
-    user_data: *mut c_void,
-    rgba: *const u8,
-    width: u32,
-    height: u32,
-) {
+extern "C" fn on_cobalt_frame(user_data: *mut c_void, rgba: *const u8, width: u32, height: u32) {
     if rgba.is_null() || width == 0 || height == 0 {
         return;
     }
@@ -94,9 +155,20 @@ extern "C" fn on_cobalt_frame(
     if guard.rgba.len() != len {
         guard.rgba.resize(len, 0);
     }
-    guard.rgba.copy_from_slice(src);
+    // GL places the bottom row first. Flip during the only staging copy.
+    let stride = width as usize * 4;
+    for (row, pixels) in guard
+        .rgba
+        .chunks_exact_mut(stride)
+        .zip(src.rchunks_exact(stride))
+    {
+        row.copy_from_slice(pixels);
+    }
     guard.width = width;
     guard.height = height;
+    if !guard.dirty {
+        wake();
+    }
     guard.dirty = true;
 }
 
@@ -114,7 +186,18 @@ extern "C" fn on_cobalt_dmabuf(
 ) {
     let fb = unsafe { &*(user_data as *const Mutex<FrameBuf>) };
     let mut guard = fb.lock().unwrap();
+    let index = buffer_index as usize;
+    if is_new {
+        guard.attached[index] = false;
+    }
+    if guard.pending_dmabuf.is_some() {
+        guard.superseded += 1;
+    } else {
+        wake();
+    }
     guard.pending_dmabuf = Some(PendingDmabuf {
+        rendered: Instant::now(),
+        submitted: false,
         buffer_index: buffer_index as usize,
         dmabuf_fd,
         width,
@@ -123,7 +206,148 @@ extern "C" fn on_cobalt_dmabuf(
         modifier,
         offset,
         pitch,
-        is_new,
+    });
+}
+
+extern "C" fn on_cobalt_stream(
+    user_data: *mut c_void,
+    op: c_int,
+    video_fd: c_int,
+    audio_fd: c_int,
+    audio_offset_ms: i64,
+) {
+    let fb = unsafe { &*(user_data as *const Mutex<FrameBuf>) };
+    // The read ends are ours from here on.
+    let owned = |fd: c_int| (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
+    let cmd = match op {
+        MATTE_STREAM_OPEN => StreamCmd::Open {
+            video: owned(video_fd),
+            audio: owned(audio_fd),
+            audio_offset_ms,
+        },
+        MATTE_STREAM_PLAY => StreamCmd::Play,
+        MATTE_STREAM_PAUSE => StreamCmd::Pause,
+        MATTE_STREAM_CLOSE => StreamCmd::Close,
+        _ => return,
+    };
+    let mut guard = fb.lock().unwrap();
+    if matches!(cmd, StreamCmd::Open { .. } | StreamCmd::Close) {
+        guard.bounds = None;
+    }
+    guard.stream.push(cmd);
+    wake();
+}
+
+// Coalesce animation updates until the next graphics swap.
+extern "C" fn on_bounds(user_data: *mut c_void, x: i32, y: i32, w: i32, h: i32) {
+    let fb = unsafe { &*(user_data as *const Mutex<FrameBuf>) };
+    let mut guard = fb.lock().unwrap();
+    guard.bounds = render::bounds((guard.width, guard.height), (x, y, w, h));
+}
+
+fn apply_bounds(app: &App, fb: &Mutex<FrameBuf>) {
+    let bounds = {
+        let mut guard = fb.lock().unwrap();
+        if !guard.stream.is_empty() {
+            return;
+        }
+        guard.bounds.take()
+    };
+    if let Some(rect) = bounds {
+        if let Err(e) = app.stream_bounds(rect) {
+            // Older shells play full screen and do not expose frame totals.
+            eprintln!("[matte-cobalt] stream bounds unavailable: {e:?}");
+        }
+    }
+}
+
+fn stream_ended(error: Option<&str>) {
+    let error = error.map(|e| CString::new(e.replace('\0', " ")).unwrap());
+    unsafe {
+        matte_cobalt_stream_event(
+            MATTE_STREAM_EVENT_ENDED,
+            0,
+            false,
+            false,
+            -1,
+            error.as_ref().map_or(std::ptr::null(), |e| e.as_ptr()),
+        )
+    };
+}
+
+fn run_stream(app: &App, cmd: StreamCmd) {
+    let r = match cmd {
+        StreamCmd::Open {
+            video,
+            audio,
+            audio_offset_ms,
+        } => app.open_stream(
+            video.as_ref().map(|f| f.as_fd()),
+            audio.as_ref().map(|f| f.as_fd()),
+            audio_offset_ms,
+        ),
+        StreamCmd::Play => {
+            eprintln!("[matte-cobalt] stream: play");
+            app.stream_play()
+        }
+        StreamCmd::Pause => {
+            eprintln!("[matte-cobalt] stream: pause");
+            app.stream_pause()
+        }
+        StreamCmd::Close => {
+            eprintln!("[matte-cobalt] stream: close");
+            app.close_stream()
+        }
+    };
+    if let Err(e) = r {
+        eprintln!("[matte-cobalt] stream: {e:?}");
+        stream_ended(Some(&format!("Matte's player: {e:?}")));
+    }
+}
+
+/// Matte's player's news about the stream, for the Starboard player.
+fn follow_player(app: &App) {
+    let events = match app.player_events() {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("[matte-cobalt] no player events: {e:?}");
+            return;
+        }
+    };
+    std::thread::spawn(move || {
+        for ev in events {
+            if ev.url != "stream" {
+                continue;
+            }
+            match ev.kind {
+                matte_sdk::player::EventKind::Progress => unsafe {
+                    matte_cobalt_stream_event(
+                        MATTE_STREAM_EVENT_PROGRESS,
+                        ev.position_ms,
+                        ev.paused.unwrap_or(false),
+                        false,
+                        ev.dropped_frames.unwrap_or(-1),
+                        std::ptr::null(),
+                    )
+                },
+                matte_sdk::player::EventKind::Ended => {
+                    let error = ev
+                        .error
+                        .map(|e| CString::new(e.replace('\0', " ")).unwrap());
+                    unsafe {
+                        matte_cobalt_stream_event(
+                            MATTE_STREAM_EVENT_ENDED,
+                            ev.position_ms,
+                            false,
+                            ev.finished.unwrap_or(false),
+                            -1,
+                            error.as_ref().map_or(std::ptr::null(), |e| e.as_ptr()),
+                        )
+                    }
+                }
+            }
+        }
+        eprintln!("[matte-cobalt] player events ended");
     });
 }
 
@@ -136,36 +360,76 @@ fn map_action(name: &str) -> Option<c_int> {
         "ok" => Some(SB_KEY_RETURN),
         "back" => Some(SB_KEY_ESCAPE),
         "play_pause" | "play-pause" | "play" | "pause" => Some(SB_KEY_MEDIA_PLAY_PAUSE),
-        "fast_forward" | "fast-forward" => Some(SB_KEY_MEDIA_NEXT),
-        "rewind" => Some(SB_KEY_MEDIA_PREV),
+        "fast_forward" | "fast-forward" => Some(SB_KEY_MEDIA_FAST_FORWARD),
+        "rewind" => Some(SB_KEY_MEDIA_REWIND),
         _ => None,
     }
+}
+
+const TV_URL: &str = "https://www.youtube.com/tv";
+
+fn launch_uri(uri: &str) -> bool {
+    if uri.contains('\0') {
+        return false;
+    }
+    if cfg!(debug_assertions) && uri.starts_with("http://127.0.0.1:") {
+        return uri
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|s| s.strip_suffix('/'))
+            .is_some_and(|port| port.parse::<u16>().is_ok());
+    }
+    uri.strip_prefix(TV_URL)
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '?', '#']))
+}
+
+#[test]
+fn only_tv_links() {
+    assert!(launch_uri("https://www.youtube.com/tv#/watch"));
+    assert!(!launch_uri("https://www.youtube.com/tvx"));
+    assert!(!launch_uri("https://www.youtube.com.example.org/tv"));
+    assert!(!launch_uri("https://www.youtube.com/tv\0"));
 }
 
 fn main() {
     let app = App::connect().expect("failed to connect to Matte system APIs");
 
-    let mut initial_url = String::from("https://www.youtube.com/tv");
+    let mut initial_url = String::from(TV_URL);
     let (w, h) = loop {
         match app.next_event() {
-            Some(Event::Resize(w, h)) => break (w, h),
-            Some(Event::Open(Some(uri))) if !uri.is_empty() => initial_url = uri,
+            Some(Event::Resize(w, h)) if w > 0 && h > 0 => break (w, h),
+            Some(Event::Open(Some(uri))) if launch_uri(&uri) => initial_url = uri,
             Some(Event::Closed | Event::Stop) | None => return,
             _ => {}
         }
     };
 
-    let render_w = w.min(3840);
-    let render_h = h.min(2160);
-
-    let render_node = app.render_node().ok().flatten();
-    eprintln!("[matte-cobalt] render_node = {:?}", render_node);
-
-    let mut gpu_surface = if render_node.is_some() {
-        app.create_gpu_surface(render_w, render_h).ok()
-    } else {
-        None
+    let pi3 = std::env::var("MATTE_BOARD").as_deref() == Ok("rpi3");
+    let profile = std::env::var("COBALT_UI").unwrap_or_default();
+    let profile = match profile.as_str() {
+        "" | "auto" if pi3 => "720p",
+        other => other,
     };
+    let (max_w, max_h) = if pi3 { (1920, 1080) } else { (3840, 2160) };
+    let (render_w, render_h) = render::size(w, h, profile);
+    let video_ratio =
+        (w.min(max_w) as f32 / render_w as f32).min(h.min(max_h) as f32 / render_h as f32);
+    let mut stats =
+        (std::env::var("COBALT_STATS").as_deref() == Ok("1")).then(render::Stats::default);
+    let software = option_env!("MATTE_COBALT_CPU_UI") == Some("1");
+    let render_node = if software {
+        None
+    } else {
+        Some(
+            app.render_node()
+                .expect("query GPU node")
+                .expect("GPU build requires Matte gpu permission"),
+        )
+    };
+    eprintln!("[matte-cobalt] stage {w}x{h}, UI {render_w}x{render_h}, video ratio {video_ratio}, GPU {render_node:?}");
+    let mut gpu_surface = render_node.as_ref().map(|_| {
+        app.create_gpu_surface(render_w, render_h)
+            .expect("create Matte GPU surface")
+    });
     let mut cpu_surface = if gpu_surface.is_none() {
         Some(
             app.create_surface(render_w, render_h)
@@ -175,14 +439,21 @@ fn main() {
         None
     };
 
-    let frame_buf = Arc::new(Mutex::new(FrameBuf {
-        rgba: Vec::new(),
-        width: render_w,
-        height: render_h,
-        dirty: false,
-        pending_dmabuf: None,
-    }));
-    let cb_ptr = Arc::into_raw(Arc::clone(&frame_buf));
+    let _ = WAKER.set(app.waker());
+    let frame_buf = FRAMES.get_or_init(|| {
+        Mutex::new(FrameBuf {
+            attached: [false; 3],
+            superseded: 0,
+            rgba: Vec::new(),
+            width: render_w,
+            height: render_h,
+            dirty: false,
+            pending_dmabuf: None,
+            stream: Vec::new(),
+            bounds: None,
+        })
+    });
+    let cb_ptr = std::ptr::from_ref(frame_buf);
 
     let lib_path = CString::new("/app/cobalt/lib/libcobalt.so").unwrap();
     let content_dir = CString::new("/app/cobalt/content").unwrap();
@@ -206,8 +477,13 @@ fn main() {
             .map_or(std::ptr::null(), |c| c.as_ptr()),
         width: render_w,
         height: render_h,
-        on_frame: Some(on_cobalt_frame),
-        on_dmabuf: Some(on_cobalt_dmabuf),
+        video_pixel_ratio: video_ratio,
+        pi3,
+        wake,
+        on_frame: software.then_some(on_cobalt_frame),
+        on_dmabuf: (!software).then_some(on_cobalt_dmabuf),
+        on_stream: Some(on_cobalt_stream),
+        on_bounds,
         user_data: cb_ptr as *mut c_void,
     };
 
@@ -215,25 +491,33 @@ fn main() {
         eprintln!("[matte-cobalt] failed to start Cobalt Evergreen");
         return;
     }
-    let _ = app.ready();
+    let mut ready = false;
+    let (mut visible, mut suspended) = (true, false);
+    follow_player(&app);
 
     let (mut free, mut frame_due) = (true, true);
 
-    loop {
+    'run: loop {
         if unsafe { matte_cobalt_stop_requested() } {
             let _ = app.request_quit();
             break;
         }
 
-        unsafe { matte_cobalt_pump_ms(4) };
+        let deadline = Instant::now() + Duration::from_micros(unsafe { matte_cobalt_dispatch() });
+
+        let cmds = std::mem::take(&mut frame_buf.lock().unwrap().stream);
+        for cmd in cmds {
+            run_stream(&app, cmd);
+        }
 
         if let Some(ref mut gs) = gpu_surface {
             let pending = frame_buf.lock().unwrap().pending_dmabuf.take();
-            if let Some(p) = pending {
-                if p.is_new {
+            if let Some(mut p) = pending {
+                let i = p.buffer_index;
+                if !frame_buf.lock().unwrap().attached[i] {
                     let fd = unsafe { BorrowedFd::borrow_raw(p.dmabuf_fd) };
-                    let _ = gs.attach_dmabuf(
-                        p.buffer_index,
+                    if let Err(e) = gs.attach_dmabuf(
+                        i,
                         &[fd],
                         p.width,
                         p.height,
@@ -241,17 +525,25 @@ fn main() {
                         p.modifier,
                         &[p.offset],
                         &[p.pitch],
-                    );
+                    ) {
+                        eprintln!("[render] attach slot {i}: {e:?}");
+                        continue;
+                    }
+                    frame_buf.lock().unwrap().attached[i] = true;
                 }
-                let _ = gs.commit(
-                    p.buffer_index,
-                    &[Rect {
-                        x: 0,
-                        y: 0,
-                        w: p.width as i64,
-                        h: p.height as i64,
-                    }],
-                );
+                apply_bounds(&app, frame_buf);
+                if let Err(e) = gs.commit(i, &[]) {
+                    eprintln!("[render] commit slot {i}: {e:?}");
+                    frame_buf.lock().unwrap().attached[i] = false;
+                    continue;
+                }
+                p.submitted = true;
+                if let Some(stats) = stats.as_mut() {
+                    stats.committed(p.rendered, frame_buf.lock().unwrap().superseded);
+                }
+                if !ready {
+                    ready = app.ready().is_ok();
+                }
             }
         } else if let Some(ref mut cs) = cpu_surface {
             if free && frame_due {
@@ -263,26 +555,26 @@ fn main() {
                     guard.dirty = false;
                     drop(guard);
 
-                    let _ = cs.commit(
-                        0,
-                        &[Rect {
-                            x: 0,
-                            y: 0,
-                            w: render_w as i64,
-                            h: render_h as i64,
-                        }],
-                    );
+                    apply_bounds(&app, frame_buf);
+                    if let Err(e) = cs.commit(0, &[]) {
+                        eprintln!("[render] CPU commit: {e:?}");
+                        continue;
+                    }
+                    if !ready {
+                        ready = app.ready().is_ok();
+                    }
                     free = false;
                     frame_due = false;
                 }
             }
         }
 
-        let mut next = match app.next_event_timeout(Duration::from_millis(4)) {
-            Ok(ev) => Some(ev),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => break,
-        };
+        let mut next =
+            match app.next_event_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(ev) => Some(ev),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
         while let Some(ev) = next {
             match ev {
                 Event::Frame => {
@@ -297,14 +589,28 @@ fn main() {
                         unsafe { matte_cobalt_release_buffer(idx as c_int) };
                     }
                 }
-                Event::Action(name) => {
+                Event::Visible(_) | Event::Suspend | Event::Resume => {
+                    match ev {
+                        Event::Visible(v) => visible = v,
+                        Event::Suspend => suspended = true,
+                        _ => suspended = false,
+                    }
+                    if let Some(stats) = stats.as_mut() {
+                        stats.last = None;
+                        stats.input = None;
+                    }
+                    unsafe { matte_cobalt_visibility(visible, suspended) };
+                }
+                Event::Action(name) if visible && !suspended => {
                     if let Some(key) = map_action(&name) {
+                        if let Some(stats) = stats.as_mut() {
+                            stats.input = Some(Instant::now());
+                        }
                         unsafe { matte_cobalt_send_key(key) };
                     }
                 }
                 Event::Closed | Event::Stop => {
-                    unsafe { matte_cobalt_stop() };
-                    return;
+                    break 'run;
                 }
                 _ => {}
             }
@@ -314,6 +620,9 @@ fn main() {
 
     unsafe {
         matte_cobalt_stop();
-        drop(Arc::from_raw(cb_ptr));
+    }
+    let cmds = std::mem::take(&mut frame_buf.lock().unwrap().stream);
+    if cmds.iter().any(|c| matches!(c, StreamCmd::Close)) {
+        let _ = app.close_stream();
     }
 }

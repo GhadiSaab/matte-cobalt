@@ -1,17 +1,32 @@
 {
   "schemaVersion": 1,
   "id": "dev.ghadisaab.cobalt",
-  "version": "0.1.1",
+  "version": "0.1.10",
   "name": "Cobalt",
-  "entrypoint": ["/app/bin/matte-cobalt"],
+  "entrypoint": [
+    "/app/bin/matte-cobalt"
+  ],
   "env": {
-    "RUST_LOG": "info"
+    "RUST_LOG": "info",
+    "COBALT_UI": "auto"
   },
   "arch": "x86_64",
-  "min_api": { "ui": 1, "lifecycle": 1 },
-  "permissions": ["network", "gpu"],
-  "limits": { "memory_mib": 1024, "pids": 256 },
+  "min_api": {
+    "ui": 1,
+    "lifecycle": 1,
+    "player": 1
+  },
+  "permissions": [
+    "network",
+    "gpu"
+  ],
+  "limits": {
+    "memory_mib": 1024,
+    "pids": 256
+  },
   "color": "#DC2626",
   "mono": "Co",
-  "handles": ["https://www.youtube.com/tv"]
+  "handles": [
+    "https://www.youtube.com/tv"
+  ]
 }

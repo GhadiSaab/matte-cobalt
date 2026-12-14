@@ -1,0 +1,225 @@
+"""Offline smoke test for the actual host, Evergreen and the GPU driver.
+
+Run inside the development container with /app mounted from the payload,
+renderD128 passed through and --network none. Simulate Matte's UI socket,
+including one refused attach and one refused commit.
+"""
+import array
+import http.server
+import json
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+media = '--media' in sys.argv
+tracks = {}
+positions = []
+software = '--software' in sys.argv
+pi3 = os.environ.get('MATTE_BOARD') == 'rpi3'
+profile = os.environ.get('COBALT_UI', 'auto')
+if profile == 'auto':
+    profile = '720p' if pi3 else '1080p'
+expected = {'720p': (1280,720), '1080p': (1920,1080), 'native': (3840,2160)}[profile]
+streams = {}
+attached = set()
+commits = []
+faults = set() if software else {"AttachDmabuf", "Commit"}
+ready = threading.Event()
+
+
+class Page(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        if media and self.path in ('/video.webm', '/video.mp4', '/audio.mp4'):
+            data = (Path('target/fixtures') / self.path[1:]).read_bytes()
+            self.send_header('Content-Type', 'video/webm' if 'webm' in self.path else ('video/mp4' if 'video' in self.path else 'audio/mp4'))
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        js = self.path == '/tick.js'
+        page = b"""<!doctype html><html><head><title>Test</title></head>
+        <body style="color:white;background:#333"><div id="box" style="width:400px;height:400px;background:red">Matte</div>
+        <script src="/tick.js"></script></body></html>"""
+        script = b"""var box = document.getElementById('box');
+        var n = 0;
+        function tick() {
+          box.style.transform = 'translateX('+ ((n++ * 10) % 500) + 'px)';
+          requestAnimationFrame(tick);
+        }
+        tick();"""
+        if media:
+            script += b'var pi3 = true;' if pi3 else b'var pi3 = false;'
+            script += Path(__file__).with_name('fixture.js').read_bytes()
+        data = script if js else page
+        self.send_header("Content-Type", "application/javascript" if js else "text/html")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Content-Security-Policy", "default-src 'self'; media-src 'self' blob:; style-src 'self' 'unsafe-inline'")
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def send(sock, **message):
+    sock.sendall(json.dumps(message).encode() + b'\0')
+
+
+def event(name, kind, **kwargs):
+    send(streams[name], parameters=dict(event=dict(kind=kind, **kwargs)), continues=True)
+
+
+def drain(fd, track):
+    with os.fdopen(fd, 'rb') as pipe:
+        while chunk := pipe.read(8192):
+            track.extend(chunk)
+
+
+def serve(name, sock):
+    buf = b""
+    received = 0
+    pipes = []
+    while True:
+        chunk, ancillary, _, _ = sock.recvmsg(16384, socket.CMSG_SPACE(16))
+        for level, kind, payload in ancillary:
+            if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                fds = array.array('i')
+                fds.frombytes(payload)
+                for fd in fds:
+                    if name == 'player':
+                        pipes.append(fd)
+                        continue
+                    assert os.fstat(fd).st_size >= expected[0]*expected[1]*4
+                    os.close(fd)
+                    received += 1
+        if not chunk:
+            return
+        buf += chunk
+        while b'\0' in buf:
+            raw, buf = buf.split(b'\0', 1)
+            req = json.loads(raw)
+            method = req['method'].split('.')[-1]
+            args = req.get('parameters', {})
+            reply = {}
+            if method == 'Events':
+                streams[name] = sock
+                return
+            if method in ('AttachDmabuf', 'AttachBuffer'):
+                assert (method == 'AttachBuffer') == software
+                assert received == 1
+                received = 0
+            if method in faults:
+                faults.remove(method)
+                send(sock, error="org.matte.ui.v1.Busy", parameters={})
+                continue
+            if method == 'OpenStream':
+                for key in ('audio_fd', 'video_fd'):
+                    if args.get(key) is not None:
+                        track = bytearray()
+                        tracks.setdefault(key, []).append(track)
+                        threading.Thread(target=drain, args=(pipes[args[key]], track), daemon=True).start()
+                pipes = []
+            elif method == 'StreamBounds':
+                positions.append(args)
+            elif method == 'GetRenderNode':
+                reply = dict(path="/dev/dri/renderD128")
+            elif method == 'CreateSurface':
+                assert (args['width'], args['height']) == expected
+                reply = dict(surface=1)
+            elif method in ('AttachDmabuf', 'AttachBuffer'):
+                attached.add(args['buffer_index'])
+            elif method == 'Commit':
+                slot = args['buffer_index']
+                assert slot in attached
+                if software:
+                    event('ui', 'released', buffer_index=slot)
+                elif commits:
+                    assert commits[-1] != slot
+                    event('ui', 'released', buffer_index=commits[-1])
+                commits.append(slot)
+            elif method == 'Ready':
+                ready.set()
+            send(sock, parameters=reply)
+
+
+def listen(name, sock):
+    while True:
+        conn, _ = sock.accept()
+        threading.Thread(target=serve, args=(name, conn), daemon=True).start()
+
+
+def sample(pid):
+    # Process CPU and resident memory over the animation only. These exclude
+    # shell compositing, video decode, network traffic and actual scanout.
+    root = Path('/proc') / str(pid)
+    fields = (root / 'stat').read_text().split()
+    cpu = (int(fields[13]) + int(fields[14])) / os.sysconf('SC_CLK_TCK')
+    pss = next(int(line.split()[1]) for line in
+               (root / 'smaps_rollup').read_text().splitlines() if line.startswith('Pss:'))
+    return time.monotonic(), cpu, pss / 1024, len(commits)
+
+
+if '--serve' in sys.argv:
+    http.server.HTTPServer(('127.0.0.1', 8753), Page).serve_forever()
+
+with tempfile.TemporaryDirectory() as root:
+    os.environ['MATTE_API_DIR'] = root
+    os.environ['COBALT_STATS'] = '1'
+    for name in ['ui', 'lifecycle', 'player']:
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(root + '/' + name + '.sock')
+        listener.listen()
+        threading.Thread(target=listen, args=(name, listener), daemon=True).start()
+    server = http.server.HTTPServer(('127.0.0.1', 0), Page)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    proc = subprocess.Popen([sys.argv[1]])
+    try:
+        until = time.monotonic() + 4
+        while not {'ui', 'lifecycle'}.issubset(streams):
+            assert time.monotonic() < until and proc.poll() is None
+            time.sleep(.01)
+        event('lifecycle', 'open', uri=f'http://127.0.0.1:{server.server_port}/')
+        time.sleep(.05)
+        event('ui', 'resize', width=3840, height=2160)
+        assert ready.wait(20), 'no successful commit'
+        before = 0
+        for i in range(240):
+            if proc.poll() is not None:
+                break
+            if i == 10:
+                start, cpu, _, count = sample(proc.pid)
+            if i == 55:
+                event('ui', 'action', action='right')
+            if i == 100:
+                end, consumed, pss, before = sample(proc.pid)
+                print(profile, 'CPU UI' if software else 'GPU UI',
+                      f'{(before-count)/(end-start):.1f} commits/s, '
+                      f'{100*(consumed-cpu)/(end-start):.1f}% of one core, '
+                      f'{pss:.1f} MiB PSS', flush=True)
+                event('lifecycle', 'suspend')
+            if i == 130:
+                assert len(commits) <= before + 3, 'continued drawing while suspended'
+                event('lifecycle', 'resume')
+            event('ui', 'frame')
+            time.sleep(1/60)
+        event('lifecycle', 'stop')
+        assert proc.wait(timeout=6) == 0
+        print(profile, "commits before suspend", before, "total", len(commits))
+        if media:
+            print('stream bounds', positions, 'pipe sizes', {k: list(map(len,v)) for k,v in tracks.items()})
+            assert any(t[:4] == b'DKIF' and t[8:12] == (b'H264' if pi3 else b'VP90') and len(t) > 1024
+                       for t in tracks.get('video_fd', []))
+            assert any(t[0] == 255 and t[1] & 246 == 240
+                       for t in tracks.get('audio_fd', []) if len(t) > 1024)
+            assert dict(x=0, y=0, w=5000, h=5000) in positions
+            # Only the local, generated fixture is written for decoder checks.
+            for key, filename in [('video_fd', 'out.ivf'), ('audio_fd', 'out.aac')]:
+                (Path('target/fixtures') / filename).write_bytes(max(tracks[key], key=len))
+        assert not faults and ready.is_set() and before > 5 and len(commits) > before + 5
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()

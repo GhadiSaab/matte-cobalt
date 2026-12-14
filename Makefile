@@ -6,8 +6,16 @@ CXXFLAGS := -O2 -std=c++17 -fPIC -DSTARBOARD \
 
 LDFLAGS := -rdynamic -Wl,--export-dynamic -lEGL -lGLESv2 -ldl -lpthread
 
-matte-cobalt-smoke: src/main.cpp src/matte_starboard.cpp starboard-ref/starboard/shared/gles/system_gles3.cc
+matte-cobalt-smoke: src/main.cpp src/matte_starboard.cpp src/sb_punch_out.cpp starboard-ref/starboard/shared/gles/system_gles3.cc
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
 clean:
-	rm -f matte-cobalt-smoke
+	rm -f matte-cobalt-smoke target/player-test target/test-engine.so
+
+.PHONY: test
+test:
+	mkdir -p target
+	$(CXX) $(CXXFLAGS) -shared tests/engine.cpp -o target/test-engine.so
+	$(CXX) $(CXXFLAGS) -Isrc tests/player.cpp src/matte_starboard.cpp src/sb_punch_out.cpp starboard-ref/starboard/shared/gles/system_gles3.cc -o target/player-test $(LDFLAGS)
+	timeout 10 target/player-test
+	timeout 10 target/player-test rpi3

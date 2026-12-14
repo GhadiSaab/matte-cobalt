@@ -1,0 +1,4 @@
+FROM matte-cobalt-dev
+RUN rustup target add aarch64-unknown-linux-gnu
+RUN dpkg --add-architecture arm64 && sed -i 's|http://deb.debian.org|https://deb.debian.org|g' /etc/apt/sources.list.d/debian.sources && apt-get update && apt-get install -y --no-install-recommends g++-aarch64-linux-gnu libegl-dev:arm64 libgles-dev:arm64 qemu-user && rm -rf /var/lib/apt/lists/*
+ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc

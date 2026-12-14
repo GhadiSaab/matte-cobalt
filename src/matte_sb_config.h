@@ -2,7 +2,11 @@
 #define MATTE_SB_CONFIG_H_
 
 #define SB_API_VERSION 16
+#if defined(__aarch64__)
+#define SB_IS_ARCH_ARM64 1
+#else
 #define SB_IS_ARCH_X64 1
+#endif
 #define SB_IS_64_BIT 1
 #define SB_IS_LITTLE_ENDIAN 1
 #define SB_SIZE_OF_POINTER 8
