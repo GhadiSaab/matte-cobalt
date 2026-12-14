@@ -1,7 +1,4 @@
-// Minimal Starboard 16 implementation for Matte Cobalt Evergreen PoC.
-// Provides POSIX sockets + epoll waiter, file storage, event scheduler,
-// headless Mesa EGL surfaceless pbuffer (1920x1080), and Phase 0 media stubs.
-
+// Starboard 16 host for Matte Cobalt Evergreen.
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
@@ -85,11 +82,15 @@ static std::atomic<uint64_t> g_swap_count{0};
 static CobaltFrameCallback g_on_frame = nullptr;
 static CobaltDmabufCallback g_on_dmabuf = nullptr;
 static void* g_on_frame_ud = nullptr;
+CobaltStreamCallback g_matte_stream_cb = nullptr;
+void* g_matte_stream_ud = nullptr;
+void (*g_matte_bounds)(void*, int, int, int, int) = nullptr;
 static void* g_cobalt_dl = nullptr;
 static void (*g_cobalt_event_handle)(const SbEvent*) = nullptr;
 static SbWindow g_active_window = kSbWindowInvalid;
 
 // ============================================================================
+#if defined(__x86_64__)
 // 0. GLIBC_2.3.2 pthread_cond_* bridge for unversioned Evergreen libcobalt.so
 // ============================================================================
 // libcobalt.so has no ELF symbol version table, so ld.so resolves its unversioned
@@ -129,6 +130,7 @@ int pthread_cond_broadcast(pthread_cond_t* cond) noexcept {
     return fn(cond);
 }
 }
+#endif
 
 // ============================================================================
 // 1. Starboard 16 Configuration Constants
@@ -189,8 +191,10 @@ struct ScheduledEvent {
 };
 
 static std::mutex g_ev_mu;
-static std::condition_variable g_ev_cv;
-static std::vector<ScheduledEvent> g_scheduled;
+static void (*g_wake)() = nullptr;
+bool g_matte_pi3 = false;
+static float g_video_ratio = 1.0f;
+static std::deque<ScheduledEvent> g_scheduled;
 static std::atomic<SbEventId> g_next_ev_id{1};
 
 static int64_t now_mono_us() {
@@ -204,11 +208,15 @@ SbEventId SbEventSchedule(SbEventCallback callback, void* context, int64_t delay
     if (!callback) return kSbEventIdInvalid;
     SbEventId id = g_next_ev_id.fetch_add(1);
     int64_t due = now_mono_us() + (delay > 0 ? delay : 0);
+    bool earliest;
     {
         std::lock_guard<std::mutex> lk(g_ev_mu);
-        g_scheduled.push_back({id, due, callback, context});
+        auto at = std::upper_bound(g_scheduled.begin(), g_scheduled.end(), due,
+            [](int64_t time, const ScheduledEvent& ev) { return time < ev.due_us; });
+        earliest = at == g_scheduled.begin();
+        g_scheduled.insert(at, {id, due, callback, context});
     }
-    g_ev_cv.notify_one();
+    if (earliest && g_wake) g_wake();
     return id;
 }
 
@@ -221,36 +229,25 @@ void SbEventCancel(SbEventId id) {
 }
 }
 
-void matte_pump_events_for_ms(int duration_ms) {
-    int64_t end_us = now_mono_us() + (int64_t)duration_ms * 1000LL;
-    while (!g_stop_requested.load() && now_mono_us() < end_us) {
-        std::vector<ScheduledEvent> ready;
-        int64_t next_due = end_us;
+// Keep cancellation effective until a callback starts. Bound each turn so a
+// self-rescheduling callback cannot starve the shell's input and release events.
+uint64_t matte_cobalt_dispatch() {
+    constexpr int64_t idle_us = 1000000;
+    const auto deadline = now_mono_us() + 2000;
+    while (!g_stop_requested.load()) {
+        ScheduledEvent ev;
         {
-            std::unique_lock<std::mutex> lk(g_ev_mu);
-            int64_t now = now_mono_us();
-            auto it = g_scheduled.begin();
-            while (it != g_scheduled.end()) {
-                if (it->due_us <= now) {
-                    ready.push_back(*it);
-                    it = g_scheduled.erase(it);
-                } else {
-                    if (it->due_us < next_due) next_due = it->due_us;
-                    ++it;
-                }
-            }
-            if (ready.empty()) {
-                int64_t wait_us = std::min(next_due - now, (int64_t)20000);
-                if (wait_us > 0) {
-                    g_ev_cv.wait_for(lk, std::chrono::microseconds(wait_us));
-                }
-                continue;
-            }
+            std::lock_guard<std::mutex> lk(g_ev_mu);
+            if (g_scheduled.empty()) return idle_us;
+            const auto now = now_mono_us();
+            ev = g_scheduled.front();
+            if (ev.due_us > now) return std::min(idle_us, ev.due_us - now);
+            if (now >= deadline) break;
+            g_scheduled.pop_front();
         }
-        for (auto& ev : ready) {
-            if (ev.cb) ev.cb(ev.ctx);
-        }
+        ev.cb(ev.ctx);
     }
+    return 0;
 }
 
 // ============================================================================
@@ -271,6 +268,7 @@ struct GbmApi {
     void* dl = nullptr;
     void* (*create_device)(int fd) = nullptr;
     void* (*surface_create)(void* gbm, uint32_t w, uint32_t h, uint32_t fmt, uint32_t flags) = nullptr;
+    void (*surface_destroy)(void*) = nullptr;
     void* (*surface_lock_front_buffer)(void* surf) = nullptr;
     void (*surface_release_buffer)(void* surf, void* bo) = nullptr;
     int (*bo_get_fd)(void* bo) = nullptr;
@@ -281,6 +279,7 @@ struct GbmApi {
 };
 
 struct GbmSlot {
+    void* owner = nullptr;
     void* bo = nullptr;
     int dmabuf_fd = -1;
     bool locked = false;
@@ -292,6 +291,32 @@ static void* g_gbm_dev = nullptr;
 static void* g_gbm_surf = nullptr;
 static std::mutex g_gbm_mu;
 static GbmSlot g_gbm_slots[3];
+static std::unordered_map<EGLSurface, void*> g_windows;
+
+// An old surface may still have a buffer on screen after a Freeze. Keep
+// its native window until the shell returns the last outstanding slot.
+static void retire_surface(void* owner) {
+    bool busy = false;
+    for (auto& slot : g_gbm_slots) {
+        if (slot.owner != owner) continue;
+        if (slot.locked) { busy = true; continue; }
+        close(slot.dmabuf_fd);
+        slot = {};
+    }
+    if (!busy) g_gbm.surface_destroy(owner);
+}
+
+static SbEglBoolean MatteDestroySurface(SbEglDisplay dpy, SbEglSurface surface) {
+    if (!eglDestroySurface(dpy, surface)) return EGL_FALSE;
+    std::lock_guard<std::mutex> lk(g_gbm_mu);
+    auto it = g_windows.find(surface);
+    if (it != g_windows.end()) {
+        if (it->second == g_gbm_surf) g_gbm_surf = nullptr;
+        retire_surface(it->second);
+        g_windows.erase(it);
+    }
+    return EGL_TRUE;
+}
 static bool g_use_gbm = false;
 static std::mutex g_vsync_mu;
 static std::condition_variable g_vsync_cv;
@@ -311,6 +336,7 @@ static bool init_gbm() {
     }
     g_gbm.create_device = reinterpret_cast<decltype(g_gbm.create_device)>(dlsym(g_gbm.dl, "gbm_create_device"));
     g_gbm.surface_create = reinterpret_cast<decltype(g_gbm.surface_create)>(dlsym(g_gbm.dl, "gbm_surface_create"));
+    g_gbm.surface_destroy = reinterpret_cast<decltype(g_gbm.surface_destroy)>(dlsym(g_gbm.dl, "gbm_surface_destroy"));
     g_gbm.surface_lock_front_buffer = reinterpret_cast<decltype(g_gbm.surface_lock_front_buffer)>(dlsym(g_gbm.dl, "gbm_surface_lock_front_buffer"));
     g_gbm.surface_release_buffer = reinterpret_cast<decltype(g_gbm.surface_release_buffer)>(dlsym(g_gbm.dl, "gbm_surface_release_buffer"));
     g_gbm.bo_get_fd = reinterpret_cast<decltype(g_gbm.bo_get_fd)>(dlsym(g_gbm.dl, "gbm_bo_get_fd"));
@@ -319,7 +345,7 @@ static bool init_gbm() {
     g_gbm.bo_get_modifier = reinterpret_cast<decltype(g_gbm.bo_get_modifier)>(dlsym(g_gbm.dl, "gbm_bo_get_modifier"));
     g_gbm.bo_get_offset = reinterpret_cast<decltype(g_gbm.bo_get_offset)>(dlsym(g_gbm.dl, "gbm_bo_get_offset"));
     if (!g_gbm.create_device || !g_gbm.surface_create || !g_gbm.surface_lock_front_buffer ||
-        !g_gbm.surface_release_buffer || !g_gbm.bo_get_fd || !g_gbm.bo_get_stride) {
+        !g_gbm.surface_destroy || !g_gbm.surface_release_buffer || !g_gbm.bo_get_fd || !g_gbm.bo_get_stride) {
         return false;
     }
     g_drm_fd = open(g_render_node.c_str(), O_RDWR | O_CLOEXEC);
@@ -346,6 +372,7 @@ static SbEglDisplay MatteEglGetDisplay(SbEglNativeDisplayType /*display_id*/) {
         std::fprintf(stderr, "[egl] GetPlatformDisplay(GBM) -> %p (err=0x%x)\n", g_egl_dpy, eglGetError());
         std::fflush(stderr);
     }
+    if (g_use_gbm) return g_egl_dpy;
     if (g_egl_dpy == EGL_NO_DISPLAY && get_platform) {
         g_egl_dpy = get_platform(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, nullptr);
         std::fprintf(stderr, "[egl] GetPlatformDisplay(SURFACELESS) -> %p\n", g_egl_dpy);
@@ -421,6 +448,9 @@ static SbEglSurface MatteEglCreatePbufferSurface(
             EGLSurface s = eglCreateWindowSurface(dpy, config, (EGLNativeWindowType)dummy_gbm, nullptr);
             std::fprintf(stderr, "[egl] GBM CreatePbufferSurface(%ux%u) -> %p (err=0x%x)\n", w, h, s, eglGetError());
             std::fflush(stderr);
+            std::lock_guard<std::mutex> lk(g_gbm_mu);
+            if (s) g_windows[s] = dummy_gbm;
+            else g_gbm.surface_destroy(dummy_gbm);
             return s;
         }
     }
@@ -445,7 +475,7 @@ static SbEglBoolean MatteEglMakeCurrent(
     SbEglSurface read,
     SbEglContext ctx
 ) {
-    static int mc_logged = 0;
+    static std::atomic<int> mc_logged{0};
     EGLBoolean ok = eglMakeCurrent(dpy, draw, read, ctx);
     if (!ok || mc_logged < 5) {
         mc_logged++;
@@ -467,6 +497,7 @@ static SbEglSurface MatteEglCreateWindowSurface(
         EGLint visual_id = 0;
         eglGetConfigAttrib(dpy, config, EGL_NATIVE_VISUAL_ID, &visual_id);
         uint32_t gbm_fmt = visual_id ? (uint32_t)visual_id : MATTE_GBM_FORMAT_ARGB8888;
+        std::lock_guard<std::mutex> lk(g_gbm_mu);
         g_gbm_surf = g_gbm.surface_create(
             g_gbm_dev, (uint32_t)g_surf_w, (uint32_t)g_surf_h,
             gbm_fmt, MATTE_GBM_BO_USE_RENDERING);
@@ -474,8 +505,11 @@ static SbEglSurface MatteEglCreateWindowSurface(
             g_main_surface = eglCreateWindowSurface(dpy, config, (EGLNativeWindowType)g_gbm_surf, nullptr);
             std::fprintf(stderr, "[egl] GBM CreateWindowSurface(fmt=0x%x) -> %p (err=0x%x)\n",
                          gbm_fmt, g_main_surface, eglGetError());
+            if (g_main_surface) g_windows[g_main_surface] = g_gbm_surf;
+            else { g_gbm.surface_destroy(g_gbm_surf); g_gbm_surf = nullptr; }
             return g_main_surface;
         }
+        return EGL_NO_SURFACE;
     }
     const EGLint pbuf_attribs[] = {
         EGL_WIDTH, g_surf_w,
@@ -508,7 +542,7 @@ static SbEglBoolean MatteEglSwapBuffers(SbEglDisplay dpy, SbEglSurface surface) 
         {
             std::lock_guard<std::mutex> lk(g_gbm_mu);
             for (int i = 0; i < 3; ++i) {
-                if (g_gbm_slots[i].bo == bo) {
+                if (g_gbm_slots[i].owner == g_gbm_surf && g_gbm_slots[i].bo == bo) {
                     slot = i;
                     fd = g_gbm_slots[i].dmabuf_fd;
                     g_gbm_slots[i].locked = true;
@@ -518,11 +552,10 @@ static SbEglBoolean MatteEglSwapBuffers(SbEglDisplay dpy, SbEglSurface surface) 
             if (slot < 0) {
                 for (int i = 0; i < 3; ++i) {
                     if (g_gbm_slots[i].bo == nullptr) {
+                        fd = g_gbm.bo_get_fd(bo);
+                        if (fd < 0) break;
                         slot = i;
-                        g_gbm_slots[i].bo = bo;
-                        g_gbm_slots[i].dmabuf_fd = g_gbm.bo_get_fd(bo);
-                        g_gbm_slots[i].locked = true;
-                        fd = g_gbm_slots[i].dmabuf_fd;
+                        g_gbm_slots[i] = {g_gbm_surf, bo, fd, true};
                         is_new = true;
                         break;
                     }
@@ -541,6 +574,17 @@ static SbEglBoolean MatteEglSwapBuffers(SbEglDisplay dpy, SbEglSurface surface) 
                 std::fflush(stderr);
             }
             g_swap_count.fetch_add(1);
+            // Limit UI submissions only. The system video player runs independently.
+            // Count rendering and the previous vsync wait toward the interval.
+            if (g_matte_pi3) {
+                using Clock = std::chrono::steady_clock;
+                static thread_local Clock::time_point next_frame{};
+                std::unique_lock<std::mutex> lk(g_vsync_mu);
+                if (Clock::now() < next_frame) {
+                    g_vsync_cv.wait_until(lk, next_frame, [] { return g_stop_requested.load(); });
+                }
+                next_frame = Clock::now() + std::chrono::microseconds(33333);
+            }
             uint64_t seq_before = 0;
             {
                 std::lock_guard<std::mutex> lk(g_vsync_mu);
@@ -551,7 +595,7 @@ static SbEglBoolean MatteEglSwapBuffers(SbEglDisplay dpy, SbEglSurface surface) 
             // Pace Cobalt's render thread to Matte's real display vsync (Event::Frame)
             // because Mesa GBM has no built-in swap interval / CRTC pacing.
             std::unique_lock<std::mutex> vlk(g_vsync_mu);
-            g_vsync_cv.wait_for(vlk, std::chrono::milliseconds(20), [&] {
+            g_vsync_cv.wait_for(vlk, std::chrono::milliseconds(50), [&] {
                 return g_vsync_seq != seq_before || g_stop_requested.load();
             });
         } else {
@@ -561,22 +605,15 @@ static SbEglBoolean MatteEglSwapBuffers(SbEglDisplay dpy, SbEglSurface surface) 
     }
 
     if (surface == g_main_surface && g_surf_w > 0 && g_surf_h > 0 && g_on_frame) {
-        glFinish();
+        // glReadPixels already waits for the result.
         static thread_local std::vector<uint8_t> tmp;
-        static thread_local std::vector<uint8_t> flipped;
+
         size_t bytes = (size_t)g_surf_w * g_surf_h * 4;
         if (tmp.size() != bytes) tmp.resize(bytes);
-        if (flipped.size() != bytes) flipped.resize(bytes);
+
         glReadPixels(0, 0, g_surf_w, g_surf_h, GL_RGBA, GL_UNSIGNED_BYTE, tmp.data());
-        size_t row_bytes = (size_t)g_surf_w * 4;
-        for (int y = 0; y < g_surf_h; ++y) {
-            std::memcpy(
-                flipped.data() + (size_t)y * row_bytes,
-                tmp.data() + (size_t)(g_surf_h - 1 - y) * row_bytes,
-                row_bytes);
-        }
         g_swap_count.fetch_add(1);
-        g_on_frame(g_on_frame_ud, flipped.data(), (uint32_t)g_surf_w, (uint32_t)g_surf_h);
+        g_on_frame(g_on_frame_ud, tmp.data(), (uint32_t)g_surf_w, (uint32_t)g_surf_h);
     }
     return eglSwapBuffers(dpy, surface);
 }
@@ -596,7 +633,7 @@ static const SbEglInterface g_matte_egl = {
     &MatteEglCreatePixmapSurface,
     &MatteEglCreateWindowSurface,
     &eglDestroyContext,
-    &eglDestroySurface,
+    &MatteDestroySurface,
     &eglGetConfigAttrib,
     &eglGetConfigs,
     &eglGetCurrentDisplay,
@@ -640,6 +677,7 @@ SbWindow SbWindowCreate(const SbWindowOptions* options) {
     return w;
 }
 bool SbWindowDestroy(SbWindow window) {
+    if (g_active_window == window) g_active_window = kSbWindowInvalid;
     delete window;
     return true;
 }
@@ -647,7 +685,7 @@ bool SbWindowGetSize(SbWindow window, SbWindowSize* size) {
     if (!window || !size) return false;
     size->width = window->width;
     size->height = window->height;
-    size->video_pixel_ratio = 1.0f;
+    size->video_pixel_ratio = g_video_ratio;
     return true;
 }
 void* SbWindowGetPlatformHandle(SbWindow window) { return window; }
@@ -657,7 +695,7 @@ void SbWindowSetDefaultOptions(SbWindowOptions* options) {
     std::memset(options, 0, sizeof(*options));
     options->size.width = (int)g_win_width;
     options->size.height = (int)g_win_height;
-    options->size.video_pixel_ratio = 1.0f;
+    options->size.video_pixel_ratio = g_video_ratio;
 }
 }
 
@@ -686,16 +724,23 @@ bool SbSystemGetPath(SbSystemPathId path_id, char* out_path, int path_size) {
 
 bool SbSystemGetProperty(SbSystemPropertyId property_id, char* out_value, int value_length) {
     if (!out_value || value_length <= 0) return false;
+#if defined(__aarch64__)
+    constexpr auto platform = "Linux; aarch64";
+    constexpr auto chipset = "aarch64";
+#else
+    constexpr auto platform = "Linux; x86_64";
+    constexpr auto chipset = "x86_64";
+#endif
     const char* v = nullptr;
     switch (property_id) {
         case kSbSystemPropertyFriendlyName: v = "Matte TV"; break;
-        case kSbSystemPropertyPlatformName: v = "Linux; x86_64"; break;
+        case kSbSystemPropertyPlatformName: v = platform; break;
         case kSbSystemPropertyBrandName: v = "Matte"; break;
         case kSbSystemPropertyModelName: v = "MatteBox"; break;
         case kSbSystemPropertySystemIntegratorName: v = "Matte"; break;
         case kSbSystemPropertyFirmwareVersion: v = "0.1.0"; break;
         case kSbSystemPropertyModelYear: v = "2026"; break;
-        case kSbSystemPropertyChipsetModelNumber: v = "x86_64"; break;
+        case kSbSystemPropertyChipsetModelNumber: v = chipset; break;
         default: return false;
     }
     if ((int)std::strlen(v) >= value_length) return false;
@@ -704,16 +749,24 @@ bool SbSystemGetProperty(SbSystemPropertyId property_id, char* out_value, int va
 }
 
 const char* SbSystemGetLocaleId() { return "en-US"; }
-int SbSystemGetNumberOfProcessors() { return (int)sysconf(_SC_NPROCESSORS_ONLN); }
+int SbSystemGetNumberOfProcessors() {
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof allowed, &allowed) == 0) return CPU_COUNT(&allowed);
+    return std::max(1, (int)sysconf(_SC_NPROCESSORS_ONLN));
+}
 int64_t SbSystemGetTotalCPUMemory() {
+    const int64_t budget = (g_matte_pi3 ? 384LL : 1024LL) * 1024 * 1024;
     struct sysinfo info;
-    if (sysinfo(&info) == 0) return (int64_t)info.totalram * info.mem_unit;
-    return 2LL * 1024 * 1024 * 1024;
+    if (sysinfo(&info) != 0) return budget;
+    return std::min(budget, (int64_t)info.totalram * info.mem_unit);
 }
 int64_t SbSystemGetUsedCPUMemory() {
-    struct sysinfo info;
-    if (sysinfo(&info) == 0) return (int64_t)(info.totalram - info.freeram) * info.mem_unit;
-    return 256LL * 1024 * 1024;
+    long pages = 0;
+    if (auto* f = fopen("/proc/self/statm", "re")) {
+        if (fscanf(f, "%*s %ld", &pages) != 1) pages = 0;
+        fclose(f);
+    }
+    return pages * sysconf(_SC_PAGESIZE);
 }
 int64_t SbSystemGetTotalGPUMemory() { return 512LL * 1024 * 1024; }
 int64_t SbSystemGetUsedGPUMemory() { return 0; }
@@ -722,7 +775,7 @@ void SbSystemHideSplashScreen() {}
 bool SbSystemNetworkIsDisconnected() { return false; }
 void SbSystemRequestConceal() {}
 void SbSystemRequestFreeze() {}
-void SbSystemRequestStop(int /*error_level*/) { g_stop_requested.store(true); }
+void SbSystemRequestStop(int /*error_level*/) { g_stop_requested.store(true); if (g_wake) g_wake(); }
 bool SbSystemSupportsResume() { return false; }
 void SbSystemBreakIntoDebugger() {
     std::fprintf(stderr, "[sb] SbSystemBreakIntoDebugger() called! eglErr=0x%x glErr=0x%x\n",
@@ -769,6 +822,10 @@ bool SbSystemSignWithCertificationSecretKey(const uint8_t* /*msg*/, size_t /*len
 bool SbCPUFeaturesGet(SbCPUFeatures* features) {
     if (!features) return false;
     std::memset(features, 0, sizeof(*features));
+#if defined(__aarch64__)
+    features->architecture = kSbCPUFeaturesArchitectureArm64;
+    features->arm.has_neon = true;
+#else
     features->architecture = kSbCPUFeaturesArchitectureX86_64;
     features->x86.vendor = "GenuineIntel";
     features->x86.has_cmov = true;
@@ -781,6 +838,7 @@ bool SbCPUFeaturesGet(SbCPUFeatures* features) {
     features->x86.has_sse41 = true;
     features->x86.has_sse42 = true;
     features->x86.has_popcnt = true;
+#endif
     return true;
 }
 
@@ -821,22 +879,22 @@ struct SbStorageRecordPrivate {
 };
 
 static std::string storage_path_for(const char* name) {
-    mkdir(g_storage_dir.c_str(), 0755);
+    if (g_storage_dir.empty() || (name && std::strchr(name, '/'))) return {};
     return g_storage_dir + "/" + (name && name[0] ? name : "default") + ".bin";
 }
 
 extern "C" {
 SbStorageRecord SbStorageOpenRecord(const char* name) {
     std::string p = storage_path_for(name);
-    int fd = open(p.c_str(), O_RDWR | O_CREAT, 0644);
+    int fd = open(p.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return kSbStorageInvalidRecord;
     return new SbStorageRecordPrivate{p, fd};
 }
 bool SbStorageCloseRecord(SbStorageRecord record) {
     if (!SbStorageIsValidRecord(record)) return false;
-    close(record->fd);
+    bool ok = close(record->fd) == 0;
     delete record;
-    return true;
+    return ok;
 }
 bool SbStorageDeleteRecord(const char* name) {
     return unlink(storage_path_for(name).c_str()) == 0;
@@ -849,19 +907,36 @@ int64_t SbStorageGetRecordSize(SbStorageRecord record) {
 }
 int64_t SbStorageReadRecord(SbStorageRecord record, char* out_data, int64_t data_size) {
     if (!SbStorageIsValidRecord(record) || !out_data || data_size < 0) return -1;
-    lseek(record->fd, 0, SEEK_SET);
-    return read(record->fd, out_data, data_size);
+    int64_t done = 0;
+    while (done < data_size) {
+        ssize_t n = pread(record->fd, out_data + done, data_size - done, done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return -1;
+        if (!n) break;
+        done += n;
+    }
+    return done;
 }
 bool SbStorageWriteRecord(SbStorageRecord record, const char* data, int64_t data_size) {
-    if (!SbStorageIsValidRecord(record) || data_size < 0) return false;
-    if (ftruncate(record->fd, 0) != 0) return false;
-    lseek(record->fd, 0, SEEK_SET);
-    int64_t w = 0;
-    while (w < data_size) {
-        ssize_t n = write(record->fd, data + w, data_size - w);
-        if (n <= 0) return false;
-        w += n;
+    if (!SbStorageIsValidRecord(record) || data_size < 0 || (!data && data_size)) return false;
+    // Keep the old record available on low disk space or an interrupted write.
+    std::string tmp = g_storage_dir + "/.record-XXXXXX";
+    int fd = mkostemp(tmp.data(), O_CLOEXEC);
+    if (fd < 0) return false;
+    int64_t done = 0;
+    while (done < data_size) {
+        ssize_t n = write(fd, data + done, data_size - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += n;
     }
+    if (done != data_size || fdatasync(fd) || rename(tmp.c_str(), record->path.c_str())) {
+        close(fd);
+        unlink(tmp.c_str());
+        return false;
+    }
+    close(record->fd);
+    record->fd = fd;
     return true;
 }
 }
@@ -1188,17 +1263,23 @@ bool matte_cobalt_start(const CobaltConfig* cfg) {
     g_render_node = cfg->render_node ? cfg->render_node : "";
     g_win_width = cfg->width ? cfg->width : 1920;
     g_win_height = cfg->height ? cfg->height : 1080;
+    g_matte_pi3 = cfg->pi3;
+    g_video_ratio = cfg->video_pixel_ratio;
+    g_wake = cfg->wake;
     g_on_frame = cfg->on_frame;
     g_on_dmabuf = cfg->on_dmabuf;
     g_on_frame_ud = cfg->user_data;
+    g_matte_stream_cb = cfg->on_stream;
+    g_matte_stream_ud = cfg->user_data;
+    g_matte_bounds = cfg->on_bounds;
     g_stop_requested.store(false);
 
     if (!g_render_node.empty()) {
-        init_gbm();
+        if (!init_gbm()) return false;
     }
 
     mkdir(g_cache_dir.c_str(), 0755);
-    mkdir(g_storage_dir.c_str(), 0755);
+    mkdir(g_storage_dir.c_str(), 0700);
 
     // RTLD_DEEPBIND ensures libcobalt.so resolves its own statically-linked
     // libraries (FreeType/HarfBuzz/Brotli/XML) internally instead of being
@@ -1231,8 +1312,17 @@ bool matte_cobalt_start(const CobaltConfig* cfg) {
     return true;
 }
 
-void matte_cobalt_pump_ms(int duration_ms) {
-    matte_pump_events_for_ms(duration_ms);
+void matte_cobalt_visibility(bool visible, bool suspended) {
+    static int state = 0;
+    const int target = suspended ? 3 : visible ? 0 : 1;
+    const SbEventType down[] = {kSbEventTypeBlur, kSbEventTypeConceal, kSbEventTypeFreeze};
+    const SbEventType up[] = {kSbEventTypeFocus, kSbEventTypeReveal, kSbEventTypeUnfreeze};
+    while (state != target && g_cobalt_event_handle) {
+        SbEvent ev{};
+        ev.type = state < target ? down[state++] : up[--state];
+        ev.timestamp = now_mono_us();
+        g_cobalt_event_handle(&ev);
+    }
 }
 
 void matte_cobalt_send_key(int sb_key) {
@@ -1254,18 +1344,13 @@ void matte_cobalt_send_key(int sb_key) {
 }
 
 void matte_cobalt_release_buffer(int buffer_index) {
-    if (!g_use_gbm || !g_gbm_surf || buffer_index < 0 || buffer_index >= 3) return;
-    void* bo = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(g_gbm_mu);
-        if (g_gbm_slots[buffer_index].locked && g_gbm_slots[buffer_index].bo) {
-            bo = g_gbm_slots[buffer_index].bo;
-            g_gbm_slots[buffer_index].locked = false;
-        }
-    }
-    if (bo) {
-        g_gbm.surface_release_buffer(g_gbm_surf, bo);
-    }
+    if (!g_use_gbm || buffer_index < 0 || buffer_index >= 3) return;
+    std::lock_guard<std::mutex> lk(g_gbm_mu);
+    auto& slot = g_gbm_slots[buffer_index];
+    if (!slot.locked) return;
+    slot.locked = false;
+    g_gbm.surface_release_buffer(slot.owner, slot.bo);
+    if (slot.owner != g_gbm_surf) retire_surface(slot.owner);
 }
 
 void matte_cobalt_on_vsync(void) {
@@ -1277,6 +1362,7 @@ void matte_cobalt_on_vsync(void) {
 }
 
 void matte_cobalt_stop(void) {
+    matte_cobalt_visibility(false, true);
     if (g_cobalt_event_handle) {
         SbEvent ev{};
         ev.type = kSbEventTypeStop;

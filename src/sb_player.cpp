@@ -171,6 +171,9 @@ static void upload_alpha_plane(GLuint tex, int w, int h, const uint8_t* data) {
 
 extern "C" {
 
+// Only the punch-out player (sb_punch_out.cpp) hands its stream to Matte.
+void matte_cobalt_stream_event(int, int64_t, bool, bool, int64_t, const char*) {}
+
 SbMediaSupportType SbMediaCanPlayMimeAndKeySystem(const char* mime, const char* key_system) {
     if (key_system && key_system[0] != '\0') return kSbMediaSupportTypeNotSupported;
     if (!mime) return kSbMediaSupportTypeNotSupported;
@@ -213,7 +216,7 @@ SbPlayer SbPlayerCreate(
     void* context,
     SbDecodeTargetGraphicsContextProvider* /*provider*/
 ) {
-    if (!param) return kSbPlayerInvalid;
+    if (!param || SbDrmSystemIsValid(param->drm_system)) return kSbPlayerInvalid;
     auto* p = new SbPlayerPrivate();
     p->dealloc_cb = deallocate_sample_func;
     p->decoder_status_cb = decoder_status_func;
@@ -311,7 +314,7 @@ void SbPlayerWriteSamples(
 
         for (int i = 0; i < number_of_sample_infos; ++i) {
             const SbPlayerSampleInfo& s = sample_infos[i];
-            if (sample_type == kSbMediaTypeVideo && player->vctx && s.buffer && s.buffer_size > 0) {
+            if (!s.drm_info && sample_type == kSbMediaTypeVideo && player->vctx && s.buffer && s.buffer_size > 0) {
                 av_packet_unref(player->pkt);
                 if (av_new_packet(player->pkt, s.buffer_size) == 0) {
                     std::memcpy(player->pkt->data, s.buffer, s.buffer_size);

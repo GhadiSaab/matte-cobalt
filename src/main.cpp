@@ -1,4 +1,8 @@
-#include <dlfcn.h>
+// Standalone software-rendered screenshot diagnostic. The packaged app
+// uses the Rust host and receives real compositor events.
+#include <algorithm>
+#include <chrono>
+#include <thread>
 #include <execinfo.h>
 #include <signal.h>
 #include <unistd.h>
@@ -12,20 +16,24 @@
 #include <atomic>
 #include <sys/stat.h>
 
-#include "starboard/event.h"
+#include "matte_cobalt_bridge.h"
 
-std::string g_content_dir = "/work/evergreen/unpacked/content";
-std::string g_cache_dir = "/tmp/cobalt-cache";
-std::string g_storage_dir = "/tmp/cobalt-storage";
-uint32_t g_win_width = 1920;
-uint32_t g_win_height = 1080;
-std::atomic<bool> g_stop_requested{false};
-std::atomic<uint64_t> g_swap_count{0};
-std::mutex g_frame_mutex;
-std::vector<uint8_t> g_last_frame_rgba;
-void (*g_cobalt_event_handle)(const SbEvent*) = nullptr;
+static uint32_t g_win_width = 1920;
+static uint32_t g_win_height = 1080;
+static std::atomic<uint64_t> g_swap_count{0};
+static std::mutex g_frame_mutex;
+static std::vector<uint8_t> g_last_frame_rgba;
 
-extern void matte_pump_events_for_ms(int duration_ms);
+static void receive_frame(void*, const uint8_t* pixels, uint32_t w, uint32_t h) {
+    std::lock_guard<std::mutex> lk(g_frame_mutex);
+    g_win_width = w;
+    g_win_height = h;
+    const size_t stride = w * 4;
+    g_last_frame_rgba.resize(stride * h);
+    for (uint32_t i = 0; i < h; ++i)
+        std::memcpy(g_last_frame_rgba.data() + i * stride, pixels + (h - 1 - i) * stride, stride);
+    ++g_swap_count;
+}
 
 static void save_ppm(const char* path, uint32_t w, uint32_t h, const std::vector<uint8_t>& rgba) {
     FILE* f = std::fopen(path, "wb");
@@ -74,41 +82,25 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--ms") == 0 && i + 1 < argc) run_ms = std::atoi(argv[++i]);
     }
 
-    mkdir(g_cache_dir.c_str(), 0755);
-    mkdir(g_storage_dir.c_str(), 0755);
-
-    std::fprintf(stderr, "[matte-cobalt] dlopen(%s)...\n", lib_path);
-    void* handle = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
-    if (!handle) {
-        std::fprintf(stderr, "[matte-cobalt] dlopen failed: %s\n", dlerror());
-        return 1;
+    CobaltConfig config{};
+    config.lib_path = lib_path;
+    config.content_dir = "/app/cobalt/content";
+    config.font_dir = "/app/cobalt/fonts/font_files";
+    config.font_cfg_dir = "/app/cobalt/fonts/config";
+    config.cache_dir = "/tmp/cobalt-cache";
+    config.storage_dir = "/tmp/cobalt-storage";
+    config.url = url;
+    config.width = g_win_width;
+    config.height = g_win_height;
+    config.video_pixel_ratio = 1;
+    config.on_frame = receive_frame;
+    if (!matte_cobalt_start(&config)) return 1;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(run_ms);
+    while (!matte_cobalt_stop_requested() && std::chrono::steady_clock::now() < end) {
+        auto delay = std::min<uint64_t>(matte_cobalt_dispatch(), 4000);
+        std::this_thread::sleep_for(std::chrono::microseconds(delay));
     }
-
-    auto get_sabi = reinterpret_cast<const char* (*)()>(dlsym(handle, "GetEvergreenSabiString"));
-    g_cobalt_event_handle = reinterpret_cast<void (*)(const SbEvent*)>(dlsym(handle, "SbEventHandle"));
-    if (!g_cobalt_event_handle) {
-        std::fprintf(stderr, "[matte-cobalt] SbEventHandle not found\n");
-        return 1;
-    }
-    std::fprintf(stderr, "[matte-cobalt] loaded! SABI=%s\n", get_sabi ? get_sabi() : "(null)");
-
-    std::string url_arg = std::string("--url=") + url;
-    const char* cobalt_argv[] = {"cobalt", url_arg.c_str(), nullptr};
-    SbEventStartData start_data{};
-    start_data.argument_count = 2;
-    start_data.argument_values = const_cast<char**>(cobalt_argv);
-    start_data.link = nullptr;
-
-    SbEvent start_ev{};
-    start_ev.type = kSbEventTypeStart;
-    start_ev.timestamp = 0;
-    start_ev.data = &start_data;
-
-    std::fprintf(stderr, "[matte-cobalt] starting Cobalt with %s (%ux%u)...\n", url, g_win_width, g_win_height);
-    g_cobalt_event_handle(&start_ev);
-
-    matte_pump_events_for_ms(run_ms);
-
+    matte_cobalt_stop();
     print_self_mem();
 
     {
@@ -121,5 +113,5 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "[matte-cobalt] no frame swapped yet\n");
         }
     }
-    return 0;
+    return g_swap_count.load() ? 0 : 1;
 }

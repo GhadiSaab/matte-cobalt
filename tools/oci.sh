@@ -18,7 +18,8 @@ ver=$(python3 -c 'import json; print(json.load(open("manifest.json"))["version"]
 rm -rf "$out"
 cargo run -q --manifest-path "$matte/src/Cargo.toml" -p matte-appctl -- \
     pack manifest.json dist/payload-x86_64 "$out" \
-    --tag "$ver" --key dist/keys/key.pem --reference ghcr.io/ghadisaab/matte-cobalt --tag-signature
+    --tag "$ver" --key dist/keys/key.pem --reference ghcr.io/ghadisaab/matte-cobalt --tag-signature \
+    --banner assets/banner.png
 
 pub=$(cat dist/keys/key.pub)
 cat > dist/repo.toml <<REPO
@@ -29,11 +30,11 @@ description = "Local matte-cobalt PoC repository"
 [[apps]]
 id = "dev.ghadisaab.cobalt"
 oci = "ghcr.io/ghadisaab/matte-cobalt"
-name = "YouTube TV"
+name = "Cobalt"
 summary = "Google Cobalt 25 Evergreen PoC"
-description = "Minimal Cobalt 25 Evergreen TV runtime with FFmpeg SbPlayer."
+description = "Cobalt 25 Evergreen with GPU rendering and Matte player integration."
 color = "#DC2626"
-mono = "YT"
+mono = "Co"
 categories = ["video"]
 keys = [{ id = "dev", pem = """
 $pub
