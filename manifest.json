@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "dev.ghadisaab.cobalt",
-  "version": "0.1.18",
+  "version": "0.1.19",
   "name": "Cobalt",
   "entrypoint": [
     "/app/bin/matte-cobalt"
