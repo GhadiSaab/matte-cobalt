@@ -28,9 +28,17 @@ Set these variables in the app manifest before packaging.
 | `COBALT_UI` | `auto` | Fit the UI inside 1280×720 on Pi 3 and 1920×1080 elsewhere. Use `720p` for 1280×720 or `native` for the stage size up to 3840×2160. |
 | `COBALT_STATS` | off | Set to `1` for commit intervals, superseded frames and time from an input event to the next newly rendered UI commit. |
 
+On GPU builds the UI follows display refresh during navigation. After
+1.5 seconds without input, continuous animation is limited to about 30
+frames per second. A key, link or focus event restores interactive
+pacing immediately. Pi 3 keeps its existing 30 fps limit. Video runs
+independently. Add `--pace` to the GPU smoke test to measure both phases.
+
 The initial stage sets the UI aspect ratio. Smaller displays keep their own
 size. Starboard's video pixel ratio reports the separate output scale, e.g.
-2 for a 1080p UI on a UHD stage. Actual video quality also depends on the
+2 for a 1080p UI on a UHD stage. When Matte changes display mode, the
+host updates that ratio while keeping the existing graphics allocation.
+Actual video quality also depends on the
 decoder, the application and the network. A commit is the shell accepting a
 frame. It does not measure when the TV showed that frame. Idle periods can
 produce long intervals.
@@ -40,10 +48,19 @@ after the first accepted frame. A committed GBM slot stays locked until Matte
 releases it, including across suspension. Data records live in `/data/cobalt`
 and the engine cache in `/cache/cobalt`.
 
+### If Cobalt asks for GPU acceleration
+
+The standard build needs a GPU that Matte can use. In QEMU, start the VM
+with `just run-qemu --gpu virgl` from the Matte checkout. If Matte cannot
+provide GPU access, Cobalt returns to Home and saves the warning in
+Notifications. The development build's CPU renderer is separate.
+
 ## Playback
 
 Cobalt handles the application, downloads and demuxing. The punch-out player
-feeds clear H.264 (Pi 3) or VP9/AV1 (other boards) video and AAC audio to Matte via IVF and ADTS pipes.
+feeds clear video and AAC audio to Matte via IVF and ADTS pipes. Pi 3 uses
+H.264 up to 1080p30. Other boards accept VP9, AV1 and MP4 H.264 up to
+level 4.2 (1080p60 for AVC).
 Matte selects its available decoding path and displays the picture underneath
 the transparent UI. Use the matching Matte checkout with OpenStream,
 StreamBounds and progress events for positioned video and frame-drop counts.
@@ -52,6 +69,9 @@ one stream, pause and normal speed. Seeking replaces the stream. Protected
 playback is unsupported.
 
 The release host accepts launch links for https://www.youtube.com/tv.
+Matte can send a new TV link to the running app. While covered or suspended,
+the host keeps the latest link until focus returns. Back sends Escape and OK
+sends Enter. The host gives Evergreen a turn between queued remote actions.
 Debug builds also accept a loopback test page. The host does not alter
 Evergreen or filter the page. A working port does not establish approval
 to distribute YouTube. Review [YouTube's terms](https://www.youtube.com/static?template=terms)
@@ -96,15 +116,27 @@ at /tvos, the staged payload's app directory at /app, writable /data and
 cargo test --locked
 make test
 cargo build --locked
+python3 tools/smoke.py target/debug/matte-cobalt --no-gpu
 for profile in 720p 1080p native; do
     COBALT_UI=$profile python3 tools/smoke.py target/debug/matte-cobalt
 done
 ```
 
 The smoke test uses a local animation and simulated Matte sockets. It checks
-GPU buffer export, rejection recovery, suspension and resumption. Use a
+GPU buffer export, rejection recovery, display mode changes and re-entering
+a focusable local Search control with OK after Back and suspend/resume. Use a
 real Matte device for playback, ad transitions, A/V sync, thermal behavior,
 display latency and long-session measurements.
+
+The punch-out player reports size changes at their media timestamps and
+keeps frame counters across seeks. For VP9 profile 0 it reads keyframe
+sizes even if the WebM track still advertises the original dimensions. The VP9 test changes from 320×180 to
+640×360 and back within one stream. To check the captured frames after
+the media test, expect runs of 48, 48 and 24 frames in that order.
+
+```sh
+ffprobe -v error -show_entries frame=width,height -of csv=p=0 target/fixtures/out.ivf | uniq -c
+```
 
 For the media test, run `tools/fixtures.sh` on a host with FFmpeg, then
 `python3 tools/smoke.py target/debug/matte-cobalt --media` in the same

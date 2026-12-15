@@ -85,6 +85,8 @@ extern "C" {
     fn matte_cobalt_start(cfg: *const CobaltConfig) -> bool;
     fn matte_cobalt_dispatch() -> u64;
     fn matte_cobalt_visibility(visible: bool, suspended: bool);
+    fn matte_cobalt_link(uri: *const c_char);
+    fn matte_cobalt_video_ratio(ratio: f32);
     fn matte_cobalt_send_key(sb_key: c_int);
     fn matte_cobalt_release_buffer(buffer_index: c_int);
     fn matte_cobalt_on_vsync();
@@ -361,6 +363,9 @@ fn map_action(name: &str) -> Option<c_int> {
         "back" => Some(SB_KEY_ESCAPE),
         "play_pause" | "play-pause" | "play" | "pause" => Some(SB_KEY_MEDIA_PLAY_PAUSE),
         "fast_forward" | "fast-forward" => Some(SB_KEY_MEDIA_FAST_FORWARD),
+        "stop" => Some(0xB2), // kSbKeyMediaStop
+        "channel-up" => Some(0x1AB),
+        "channel-down" => Some(0x1AC),
         "rewind" => Some(SB_KEY_MEDIA_REWIND),
         _ => None,
     }
@@ -390,6 +395,16 @@ fn only_tv_links() {
     assert!(!launch_uri("https://www.youtube.com/tv\0"));
 }
 
+const GPU_REQUIRED: &str = "Cobalt needs GPU acceleration. Enable 3D graphics and try again.";
+
+fn launch_error(app: &App, message: &str, detail: impl std::fmt::Debug) {
+    eprintln!("[matte-cobalt] {message} {detail:?}");
+    if let Err(err) = app.notify(message, matte_sdk::Tone::Warning, true) {
+        eprintln!("[matte-cobalt] notification failed: {err:?}");
+    }
+    let _ = app.request_quit();
+}
+
 fn main() {
     let app = App::connect().expect("failed to connect to Matte system APIs");
 
@@ -411,25 +426,46 @@ fn main() {
     };
     let (max_w, max_h) = if pi3 { (1920, 1080) } else { (3840, 2160) };
     let (render_w, render_h) = render::size(w, h, profile);
-    let video_ratio =
-        (w.min(max_w) as f32 / render_w as f32).min(h.min(max_h) as f32 / render_h as f32);
+    // Keep the allocated UI surface stable across display mode changes.
+    let output_ratio = |w: u32, h: u32| {
+        (w.min(max_w) as f32 / render_w as f32).min(h.min(max_h) as f32 / render_h as f32)
+    };
+    let video_ratio = output_ratio(w, h);
+    let mut pending_ratio = None;
+    let mut pending_link = None;
     let mut stats =
         (std::env::var("COBALT_STATS").as_deref() == Ok("1")).then(render::Stats::default);
     let software = option_env!("MATTE_COBALT_CPU_UI") == Some("1");
     let render_node = if software {
         None
     } else {
-        Some(
-            app.render_node()
-                .expect("query GPU node")
-                .expect("GPU build requires Matte gpu permission"),
-        )
+        match app.render_node() {
+            Ok(Some(node)) => Some(node),
+            Ok(None) => return launch_error(&app, GPU_REQUIRED, "no render node"),
+            Err(err) => {
+                return launch_error(
+                    &app,
+                    "Cobalt couldn’t check graphics support. Check for Matte updates.",
+                    err,
+                );
+            }
+        }
     };
     eprintln!("[matte-cobalt] stage {w}x{h}, UI {render_w}x{render_h}, video ratio {video_ratio}, GPU {render_node:?}");
-    let mut gpu_surface = render_node.as_ref().map(|_| {
-        app.create_gpu_surface(render_w, render_h)
-            .expect("create Matte GPU surface")
-    });
+    let mut gpu_surface = if render_node.is_some() {
+        match app.create_gpu_surface(render_w, render_h) {
+            Ok(surface) => Some(surface),
+            Err(err) => {
+                return launch_error(
+                    &app,
+                    "Cobalt couldn’t start the display. Restart Matte and try again.",
+                    err,
+                );
+            }
+        }
+    } else {
+        None
+    };
     let mut cpu_surface = if gpu_surface.is_none() {
         Some(
             app.create_surface(render_w, render_h)
@@ -488,8 +524,11 @@ fn main() {
     };
 
     if !unsafe { matte_cobalt_start(&cfg) } {
-        eprintln!("[matte-cobalt] failed to start Cobalt Evergreen");
-        return;
+        return launch_error(
+            &app,
+            "Cobalt couldn’t start. Restart Matte and try again.",
+            "Evergreen initialization failed",
+        );
     }
     let mut ready = false;
     let (mut visible, mut suspended) = (true, false);
@@ -601,18 +640,36 @@ fn main() {
                     }
                     unsafe { matte_cobalt_visibility(visible, suspended) };
                 }
+                Event::Resize(w, h) if w > 0 && h > 0 => {
+                    pending_ratio = Some(output_ratio(w, h));
+                }
+                Event::Open(Some(uri)) if launch_uri(&uri) => {
+                    pending_link = CString::new(uri).ok();
+                }
                 Event::Action(name) if visible && !suspended => {
                     if let Some(key) = map_action(&name) {
                         if let Some(stats) = stats.as_mut() {
                             stats.input = Some(Instant::now());
                         }
                         unsafe { matte_cobalt_send_key(key) };
+                        // Let Evergreen process focus changes before the next
+                        // queued action, even during a burst of remote repeats.
+                        break;
                     }
                 }
                 Event::Closed | Event::Stop => {
                     break 'run;
                 }
                 _ => {}
+            }
+            // Frozen engines must receive Unfreeze before any other event.
+            if visible && !suspended {
+                if let Some(ratio) = pending_ratio.take() {
+                    unsafe { matte_cobalt_video_ratio(ratio) };
+                }
+                if let Some(uri) = pending_link.take() {
+                    unsafe { matte_cobalt_link(uri.as_ptr()) };
+                }
             }
             next = app.try_next_event();
         }

@@ -73,6 +73,8 @@ typedef struct CobaltConfig {
 bool matte_cobalt_start(const CobaltConfig* cfg);
 uint64_t matte_cobalt_dispatch(void);
 void matte_cobalt_visibility(bool visible, bool suspended);
+void matte_cobalt_link(const char* uri);
+void matte_cobalt_video_ratio(float ratio);
 void matte_cobalt_send_key(int sb_key);
 void matte_cobalt_release_buffer(int buffer_index);
 void matte_cobalt_on_vsync(void);

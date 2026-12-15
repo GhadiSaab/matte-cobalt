@@ -16,6 +16,9 @@ import tempfile
 import threading
 import time
 
+no_gpu = '--no-gpu' in sys.argv
+notifications = []
+quit_requested = threading.Event()
 media = '--media' in sys.argv
 tracks = {}
 positions = []
@@ -30,11 +33,16 @@ attached = set()
 commits = []
 faults = set() if software else {"AttachDmabuf", "Commit"}
 ready = threading.Event()
+reentered = threading.Event()
 
 
 class Page(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
+        if self.path == '/reentered':
+            reentered.set()
+            self.end_headers()
+            return
         if media and self.path in ('/video.webm', '/video.mp4', '/audio.mp4'):
             data = (Path('target/fixtures') / self.path[1:]).read_bytes()
             self.send_header('Content-Type', 'video/webm' if 'webm' in self.path else ('video/mp4' if 'video' in self.path else 'audio/mp4'))
@@ -52,7 +60,25 @@ class Page(http.server.BaseHTTPRequestHandler):
           box.style.transform = 'translateX('+ ((n++ * 10) % 500) + 'px)';
           requestAnimationFrame(tick);
         }
-        tick();"""
+        tick();
+        // Exercise the real remote-to-DOM path, including focus after resume.
+        var search = document.createElement('div');
+        search.setAttribute('tabindex', '0');
+        search.textContent = 'Search';
+        document.body.appendChild(search);
+        var keyLog = [];
+        document.addEventListener('keydown', function(e) {
+          if (e.keyCode === 13) search.focus();
+          if (e.keyCode === 27) search.blur();
+        });
+        document.addEventListener('keyup', function(e) {
+          keyLog.push(e.keyCode + (document.activeElement === search ? 'in' : 'out'));
+          if (keyLog.join(',') === '39out,13in,27out,13in') {
+            var report = new XMLHttpRequest();
+            report.open('GET', '/reentered');
+            report.send();
+          }
+        });"""
         if media:
             script += b'var pi3 = true;' if pi3 else b'var pi3 = false;'
             script += Path(__file__).with_name('fixture.js').read_bytes()
@@ -125,7 +151,11 @@ def serve(name, sock):
             elif method == 'StreamBounds':
                 positions.append(args)
             elif method == 'GetRenderNode':
-                reply = dict(path="/dev/dri/renderD128")
+                reply = dict(path=None if no_gpu else "/dev/dri/renderD128")
+            elif method == 'Notify':
+                notifications.append(args)
+            elif method == 'RequestQuit':
+                quit_requested.set()
             elif method == 'CreateSurface':
                 assert (args['width'], args['height']) == expected
                 reply = dict(surface=1)
@@ -168,7 +198,7 @@ if '--serve' in sys.argv:
 with tempfile.TemporaryDirectory() as root:
     os.environ['MATTE_API_DIR'] = root
     os.environ['COBALT_STATS'] = '1'
-    for name in ['ui', 'lifecycle', 'player']:
+    for name in ['ui', 'lifecycle', 'player', 'notify']:
         listener = socket.socket(socket.AF_UNIX)
         listener.bind(root + '/' + name + '.sock')
         listener.listen()
@@ -184,15 +214,28 @@ with tempfile.TemporaryDirectory() as root:
         event('lifecycle', 'open', uri=f'http://127.0.0.1:{server.server_port}/')
         time.sleep(.05)
         event('ui', 'resize', width=3840, height=2160)
+        if no_gpu:
+            assert proc.wait(timeout=5) == 0
+            assert quit_requested.is_set() and not ready.is_set() and not commits
+            assert notifications == [dict(
+                text="Cobalt needs GPU acceleration. Enable 3D graphics and try again.",
+                tone="warning", history=True)]
+            print('No GPU: warning sent, clean exit')
+            sys.exit(0)
         assert ready.wait(20), 'no successful commit'
         before = 0
-        for i in range(240):
+        pace = '--pace' in sys.argv
+        for i in range(380 if pace else 240):
             if proc.poll() is not None:
                 break
             if i == 10:
                 start, cpu, _, count = sample(proc.pid)
             if i == 55:
                 event('ui', 'action', action='right')
+            if i in (65, 175):
+                event('ui', 'action', action='ok')
+            if i == 85:
+                event('ui', 'action', action='back')
             if i == 100:
                 end, consumed, pss, before = sample(proc.pid)
                 print(profile, 'CPU UI' if software else 'GPU UI',
@@ -202,7 +245,18 @@ with tempfile.TemporaryDirectory() as root:
                 event('lifecycle', 'suspend')
             if i == 130:
                 assert len(commits) <= before + 3, 'continued drawing while suspended'
+                event('ui', 'resize', width=1280, height=720)
                 event('lifecycle', 'resume')
+            if i == 190:
+                event('ui', 'resize', width=3840, height=2160)
+            if pace and i == 285:
+                quiet, ticks, _, frames = sample(proc.pid)
+            if pace and i == 375:
+                end, consumed, _, count = sample(proc.pid)
+                rate = (count - frames) / (end - quiet)
+                print(f'Quiet animation {rate:.1f} commits/s, '
+                      f'{100*(consumed-ticks)/(end-quiet):.1f}% of one core')
+                assert 0 < rate <= 32, 'GPU animation should settle below 32 fps'
             event('ui', 'frame')
             time.sleep(1/60)
         event('lifecycle', 'stop')
@@ -218,6 +272,7 @@ with tempfile.TemporaryDirectory() as root:
             # Only the local, generated fixture is written for decoder checks.
             for key, filename in [('video_fd', 'out.ivf'), ('audio_fd', 'out.aac')]:
                 (Path('target/fixtures') / filename).write_bytes(max(tracks[key], key=len))
+        assert reentered.is_set(), 'could not refocus the local Search control'
         assert not faults and ready.is_set() and before > 5 and len(commits) > before + 5
     finally:
         if proc.poll() is None:

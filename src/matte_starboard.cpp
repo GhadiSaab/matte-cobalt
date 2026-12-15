@@ -193,7 +193,7 @@ struct ScheduledEvent {
 static std::mutex g_ev_mu;
 static void (*g_wake)() = nullptr;
 bool g_matte_pi3 = false;
-static float g_video_ratio = 1.0f;
+static std::atomic<float> g_video_ratio{1.0f};
 static std::deque<ScheduledEvent> g_scheduled;
 static std::atomic<SbEventId> g_next_ev_id{1};
 
@@ -321,6 +321,17 @@ static bool g_use_gbm = false;
 static std::mutex g_vsync_mu;
 static std::condition_variable g_vsync_cv;
 static uint64_t g_vsync_seq = 0;
+static std::atomic<int64_t> g_interactive_until{0};
+
+static bool pace_ui() {
+    return g_matte_pi3 || now_mono_us() >= g_interactive_until.load();
+}
+
+static void interactive_ui() {
+    if (g_matte_pi3) return;
+    g_interactive_until.store(now_mono_us() + 1500000);
+    g_vsync_cv.notify_all();
+}
 
 static EGLDisplay g_egl_dpy = EGL_NO_DISPLAY;
 static EGLSurface g_main_surface = EGL_NO_SURFACE;
@@ -550,15 +561,20 @@ static SbEglBoolean MatteEglSwapBuffers(SbEglDisplay dpy, SbEglSurface surface) 
                 }
             }
             if (slot < 0) {
+                // A driver may rotate through more BOs than Matte has slots.
+                // Prefer an empty slot, then replace a returned attachment.
+                int available = -1;
                 for (int i = 0; i < 3; ++i) {
-                    if (g_gbm_slots[i].bo == nullptr) {
-                        fd = g_gbm.bo_get_fd(bo);
-                        if (fd < 0) break;
-                        slot = i;
-                        g_gbm_slots[i] = {g_gbm_surf, bo, fd, true};
-                        is_new = true;
-                        break;
-                    }
+                    if (g_gbm_slots[i].locked) continue;
+                    available = i;
+                    if (!g_gbm_slots[i].bo) break;
+                }
+                if (available >= 0 && (fd = g_gbm.bo_get_fd(bo)) >= 0) {
+                    slot = available;
+                    auto& old = g_gbm_slots[slot];
+                    if (old.dmabuf_fd >= 0) close(old.dmabuf_fd);
+                    old = {g_gbm_surf, bo, fd, true};
+                    is_new = true;
                 }
             }
         }
@@ -576,12 +592,14 @@ static SbEglBoolean MatteEglSwapBuffers(SbEglDisplay dpy, SbEglSurface surface) 
             g_swap_count.fetch_add(1);
             // Limit UI submissions only. The system video player runs independently.
             // Count rendering and the previous vsync wait toward the interval.
-            if (g_matte_pi3) {
+            // Navigation runs at display cadence. Cap background animation
+            // after a quiet interval and interrupt the wait on remote input.
+            if (pace_ui()) {
                 using Clock = std::chrono::steady_clock;
                 static thread_local Clock::time_point next_frame{};
                 std::unique_lock<std::mutex> lk(g_vsync_mu);
                 if (Clock::now() < next_frame) {
-                    g_vsync_cv.wait_until(lk, next_frame, [] { return g_stop_requested.load(); });
+                    g_vsync_cv.wait_until(lk, next_frame, [] { return g_stop_requested.load() || !pace_ui(); });
                 }
                 next_frame = Clock::now() + std::chrono::microseconds(33333);
             }
@@ -1264,6 +1282,7 @@ bool matte_cobalt_start(const CobaltConfig* cfg) {
     g_win_width = cfg->width ? cfg->width : 1920;
     g_win_height = cfg->height ? cfg->height : 1080;
     g_matte_pi3 = cfg->pi3;
+    interactive_ui();
     g_video_ratio = cfg->video_pixel_ratio;
     g_wake = cfg->wake;
     g_on_frame = cfg->on_frame;
@@ -1320,13 +1339,38 @@ void matte_cobalt_visibility(bool visible, bool suspended) {
     while (state != target && g_cobalt_event_handle) {
         SbEvent ev{};
         ev.type = state < target ? down[state++] : up[--state];
+        if (ev.type == kSbEventTypeFocus) interactive_ui();
         ev.timestamp = now_mono_us();
         g_cobalt_event_handle(&ev);
     }
 }
 
+void matte_cobalt_link(const char* uri) {
+    if (!g_cobalt_event_handle || !uri) return;
+    interactive_ui();
+    SbEvent ev{};
+    ev.type = kSbEventTypeLink;
+    ev.timestamp = now_mono_us();
+    ev.data = const_cast<char*>(uri);
+    g_cobalt_event_handle(&ev);
+}
+
+void matte_cobalt_video_ratio(float ratio) {
+    if (!(ratio > 0) || g_video_ratio.exchange(ratio) == ratio) return;
+    SbEventWindowSizeChangedData data{};
+    data.window = g_active_window;
+    if (!g_cobalt_event_handle || !SbWindowGetSize(data.window, &data.size)) return;
+    std::fprintf(stderr, "[matte-cobalt] video ratio changed to %.3f\n", ratio);
+    SbEvent ev{};
+    ev.type = kSbEventTypeWindowSizeChanged;
+    ev.timestamp = now_mono_us();
+    ev.data = &data;
+    g_cobalt_event_handle(&ev);
+}
+
 void matte_cobalt_send_key(int sb_key) {
     if (!g_cobalt_event_handle || !SbWindowIsValid(g_active_window)) return;
+    interactive_ui();
     for (SbInputEventType t : {kSbInputEventTypePress, kSbInputEventTypeUnpress}) {
         SbInputData data{};
         data.window = g_active_window;

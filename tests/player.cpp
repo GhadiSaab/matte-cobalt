@@ -31,6 +31,12 @@ int main(int argc, char**) {
     matte_cobalt_visibility(false, false);
     matte_cobalt_visibility(true, false);
 
+    auto window = SbWindowCreate(nullptr);
+    matte_cobalt_video_ratio(2);
+    matte_cobalt_video_ratio(2);
+    matte_cobalt_link("https://www.youtube.com/tv");
+    SbWindowDestroy(window);
+
     // Force a short write to the replacement. The old bytes must survive.
     assert(!SbStorageIsValidRecord(SbStorageOpenRecord("../other")));
     auto record = SbStorageOpenRecord("settings");
@@ -61,9 +67,10 @@ int main(int argc, char**) {
     };
     assert(supports(R"(video/mp4; codecs="vp09.00.51.08, mp4a.40.2")") == !config.pi3);
     assert(supports("video/mp4; codecs=av01.0.12M.08; width=3840; framerate=60") == !config.pi3);
-    assert(supports(R"(video/mp4; codecs="avc1.640028, mp4a.40.2"; width=1920; height=1080; framerate=29.97)") == config.pi3);
+    assert(supports(R"(video/mp4; codecs="avc1.640028, mp4a.40.2"; width=1920; height=1080; framerate=29.97)"));
     assert(!supports("video/mp4; codecs=avc1.640028; width=3840"));
-    assert(!supports("video/mp4; codecs=avc1.640028; framerate=60"));
+    assert(supports("video/mp4; codecs=avc1.64002A; framerate=60") == !config.pi3);
+    assert(!supports("video/mp4; codecs=avc1.64002A; framerate=120"));
     assert(!supports("video/mp4; codecs=avc1.6E0028"));
     assert(!supports("video/webm; codecs=avc1"));
     assert(SbMediaCanPlayMimeAndKeySystem("video/webm; codecs=\"vp9, opus\"", "") == kSbMediaSupportTypeNotSupported);
@@ -97,6 +104,31 @@ int main(int argc, char**) {
     assert(opens == 1 && bounds_width == 640 && bytes_freed == 1);
     char header[32];
     assert(read(video, header, sizeof header) == 32 && !memcmp(header, "DKIF", 4));
+    SbPlayerInfo info{};
+    s.buffer_size = 100;
+    s.timestamp = 1000000;
+    s.video_sample_info.stream_info.frame_width = 1920;
+    s.video_sample_info.stream_info.frame_height = 1080;
+    SbPlayerWriteSamples(player, kSbMediaTypeVideo, &s, 1);
+    matte_cobalt_stream_event(MATTE_STREAM_EVENT_PROGRESS, 999, true, false, 1, nullptr);
+    SbPlayerGetInfo(player, &info);
+    assert(info.frame_width == 1280 && info.frame_height == 720);
+    matte_cobalt_stream_event(MATTE_STREAM_EVENT_PROGRESS, 1000, true, false, 1, nullptr);
+    SbPlayerGetInfo(player, &info);
+    assert(info.frame_width == 1920 && info.frame_height == 1080 && opens == 1);
+    if (!config.pi3) {
+        // A VP9 keyframe can switch to 320x180 while WebM still says 1080p.
+        const uint8_t key[] = {0x82,0x49,0x83,0x42,0,0x13,0xf0,0x0b,0x36};
+        std::memcpy(data.data(), key, sizeof key);
+        s.timestamp = 2000000;
+        SbPlayerWriteSamples(player, kSbMediaTypeVideo, &s, 1);
+        data[0] = 0x86; // subsequent inter frame
+        s.timestamp += 40000;
+        SbPlayerWriteSamples(player, kSbMediaTypeVideo, &s, 1);
+        matte_cobalt_stream_event(MATTE_STREAM_EVENT_PROGRESS, 2100, true, false, 1, nullptr);
+        SbPlayerGetInfo(player, &info);
+        assert(info.frame_width == 320 && info.frame_height == 180);
+    }
     // Keep the pipe unread. The old writer must exit during a paused seek.
     SbPlayerSetPlaybackRate(player, 0);
     SbPlayerSeek(player, 3000000, 2);
@@ -107,14 +139,13 @@ int main(int argc, char**) {
     SbPlayerWriteSamples(player, kSbMediaTypeVideo, &s, 1);
     matte_cobalt_stream_event(MATTE_STREAM_EVENT_ENDED, 0, false, false, -1, nullptr);
     matte_cobalt_stream_event(MATTE_STREAM_EVENT_PROGRESS, 200, true, false, 1, nullptr);
-    SbPlayerInfo info{};
     SbPlayerGetInfo(player, &info);
-    assert(info.current_media_timestamp == 3200000 && info.dropped_video_frames == 1);
+    assert(info.current_media_timestamp == 3200000 && info.dropped_video_frames == 2 && info.total_video_frames == (config.pi3 ? 3 : 5));
     assert(info.is_paused && opens == 2);
     SbDrmSampleInfo encrypted{};
     s.drm_info = &encrypted;
     SbPlayerWriteSamples(player, kSbMediaTypeVideo, &s, 1);
-    assert(errors == 1 && bytes_freed == 3);
+    assert(errors == 1 && bytes_freed == (config.pi3 ? 4 : 6));
     SbPlayerDestroy(player);
     close(video);
     assert(destroyed == 1);

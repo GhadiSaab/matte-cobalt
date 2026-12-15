@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "dev.ghadisaab.cobalt",
-  "version": "0.1.10",
+  "version": "0.1.16",
   "name": "Cobalt",
   "entrypoint": [
     "/app/bin/matte-cobalt"
@@ -14,7 +14,8 @@
   "min_api": {
     "ui": 1,
     "lifecycle": 1,
-    "player": 1
+    "player": 1,
+    "notify": 1
   },
   "permissions": [
     "network",

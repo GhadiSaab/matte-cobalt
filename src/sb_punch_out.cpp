@@ -117,6 +117,7 @@ std::vector<uint8_t> adts_frame(const Adts& a, const uint8_t* data, int size) {
 const char* ivf_fourcc(SbMediaVideoCodec c) {
     if (g_matte_pi3) return c == kSbMediaVideoCodecH264 ? "H264" : nullptr;
     switch (c) {
+        case kSbMediaVideoCodecH264: return "H264";
         case kSbMediaVideoCodecVp9: return "VP90";
         case kSbMediaVideoCodecAv1: return "AV01";
         case kSbMediaVideoCodecVp8: return "VP80";
@@ -264,6 +265,9 @@ struct SbPlayerPrivate {
     SbMediaVideoCodec vcodec = kSbMediaVideoCodecNone;
     int width = 0;
     int height = 0;
+    struct SizeChange { int64_t pts; int width, height; };
+    std::deque<SizeChange> sizes;
+    int input_width = 0, input_height = 0;
     Adts adts;
 
     int ticket = SB_PLAYER_INITIAL_TICKET;
@@ -282,7 +286,7 @@ struct SbPlayerPrivate {
     bool video_eos = false, audio_eos = false;
     int vsamples = 0, asamples = 0;
     int frames = 0;
-    int dropped = 0;
+    int dropped = 0, dropped_before_seek = 0;
     int x = 0, y = 0, render_width = 0, render_height = 0;
     size_t held_bytes = 0;
     bool failed = false;
@@ -480,7 +484,10 @@ void matte_cobalt_stream_event(int kind, int64_t position_ms, bool paused, bool 
                          paused ? ", paused" : "", p->stale_ends);
         }
         if (!p->opened || p->stale_ends > 0 || (!p->vw && !p->aw)) return;
-        if (dropped >= 0) p->dropped = (int)std::min<int64_t>(dropped, p->frames);
+        if (dropped >= 0) {
+            int lost = static_cast<int>(std::min<int64_t>(dropped, p->vsamples));
+            p->dropped = std::max(p->dropped, p->dropped_before_seek + lost);
+        }
         p->pos_us = position_ms * 1000;
         p->pos_paused = paused;
         p->pos_at = Clock::now();
@@ -522,9 +529,9 @@ SbMediaSupportType SbMediaCanPlayMimeAndKeySystem(const char* mime, const char* 
     auto container = trim(text.substr(0,text.find(';')));
     bool video = container == "video/mp4" || container == "video/webm";
     if (!video && container != "audio/mp4") return kSbMediaSupportTypeNotSupported;
-    if (g_matte_pi3 && video) {
+    if (video && (g_matte_pi3 || text.find("avc1") != View::npos)) {
         if (container != "video/mp4") return kSbMediaSupportTypeNotSupported;
-        // Only advertise modes suitable for the Pi 3's H.264 decoder.
+        // Limit clear AVC to 1080p60, or 1080p30 on Pi 3.
         View params = text;
         while (params.find(';') != View::npos) {
             params.remove_prefix(params.find(';') + 1);
@@ -533,7 +540,7 @@ SbMediaSupportType SbMediaCanPlayMimeAndKeySystem(const char* mime, const char* 
             if (eq == View::npos) continue;
             auto key = trim(field.substr(0, eq));
             int limit = key == "width" ? 1920 : key == "height" ? 1080 :
-                        key == "framerate" ? 30 : 0;
+                        key == "framerate" ? (g_matte_pi3 ? 30 : 60) : 0;
             if (!limit) continue;
             auto value = trim(field.substr(eq + 1));
             if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
@@ -557,7 +564,7 @@ SbMediaSupportType SbMediaCanPlayMimeAndKeySystem(const char* mime, const char* 
         auto comma = text.find(',');
         auto c = trim(text.substr(0,comma));
         auto family = c.substr(0,c.find('.'));
-        if (video && g_matte_pi3 && family == "avc1") {
+        if (video && container == "video/mp4" && family == "avc1") {
             if (c != family) {
                 unsigned avc;
                 if (c.size() != 11) return kSbMediaSupportTypeNotSupported;
@@ -565,7 +572,7 @@ SbMediaSupportType SbMediaCanPlayMimeAndKeySystem(const char* mime, const char* 
                 if (result.ec != std::errc{} || result.ptr != c.data()+11)
                     return kSbMediaSupportTypeNotSupported;
                 unsigned profile = avc >> 16;
-                if ((profile != 66 && profile != 77 && profile != 100) || (avc & 255) > 41)
+                if ((profile != 66 && profile != 77 && profile != 100) || (avc & 255) > (g_matte_pi3 ? 41u : 42u))
                     return kSbMediaSupportTypeNotSupported;
             }
             has_video = true;
@@ -694,7 +701,9 @@ void SbPlayerSeek(SbPlayer player, int64_t seek_to_timestamp, int ticket) {
     if (player->opened) stream_call(MATTE_STREAM_PAUSE);
     drop_stream(player);
     player->ticket = ticket;
-    player->dropped = player->frames = 0;
+    // Matte counts per stream. Starboard counts over the player's lifetime.
+    player->dropped_before_seek = player->dropped;
+    player->sizes.clear();
     player->seek_to = seek_to_timestamp;
     player->last_time = seek_to_timestamp;
     if (player->player_status_cb) {
@@ -732,9 +741,31 @@ void SbPlayerWriteSamples(SbPlayer player, SbMediaType type, const SbPlayerSampl
                 item = ivf_frame(s.timestamp - base, data, s.buffer_size);
                 p->vsamples++;
                 p->frames++;
-                if (s.video_sample_info.stream_info.frame_width > 0) {
-                    p->width = s.video_sample_info.stream_info.frame_width;
-                    p->height = s.video_sample_info.stream_info.frame_height;
+                // Compressed input can be seconds ahead of presentation.
+                // Keep the first dimensions for the IVF header during preroll.
+                const auto& info = s.video_sample_info.stream_info;
+                int width = info.frame_width, height = info.frame_height;
+                // WebM can keep the initial TrackEntry dimensions through
+                // VP9 switches. Profile 0 keyframes carry the coded size
+                // after the sync code and four bits of colour information.
+                if (p->vcodec == kSbMediaVideoCodecVp9 && s.buffer_size >= 9 &&
+                    (data[0] & 0xfc) == 0x80 && data[1] == 0x49 &&
+                    data[2] == 0x83 && data[3] == 0x42 && (data[4] >> 5) != 7) {
+                    width = 1 + (((data[4] & 15) << 12) | (data[5] << 4) | (data[6] >> 4));
+                    height = 1 + (((data[6] & 15) << 12) | (data[7] << 4) | (data[8] >> 4));
+                } else if (p->vsamples > 1 && width == p->input_width && height == p->input_height) {
+                    width = height = 0; // unchanged container metadata
+                }
+                p->input_width = info.frame_width;
+                p->input_height = info.frame_height;
+                if (width > 0 && height > 0) {
+                    if (p->vsamples == 1) {
+                        p->width = width;
+                        p->height = height;
+                    } else if (width != (p->sizes.empty() ? p->width : p->sizes.back().width) ||
+                               height != (p->sizes.empty() ? p->height : p->sizes.back().height)) {
+                        p->sizes.push_back({s.timestamp, width, height});
+                    }
                 }
             } else {
                 if (!p->have_a0) {
@@ -800,6 +831,14 @@ void SbPlayerGetInfo(SbPlayer player, SbPlayerInfo* out) {
     std::lock_guard<std::recursive_mutex> lk(player->mu);
     out->current_media_timestamp = media_time(player);
     out->duration = SB_PLAYER_NO_DURATION;
+    while (!player->sizes.empty() && player->sizes.front().pts <= out->current_media_timestamp) {
+        const auto& change = player->sizes.front();
+        player->width = change.width;
+        player->height = change.height;
+        std::fprintf(stderr, "[punch-out] video %dx%d at %.3fs\n",
+                     change.width, change.height, change.pts / 1e6);
+        player->sizes.pop_front();
+    }
     out->frame_width = player->width;
     out->frame_height = player->height;
     out->is_paused = player->rate == 0.0;
