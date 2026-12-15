@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <cassert>
 #include <cstring>
+#include <string>
 #include <poll.h>
 #include <unistd.h>
 #include <vector>
@@ -69,6 +70,14 @@ int main(int argc, char**) {
     assert(supports("video/mp4; codecs=av01.0.12M.08; width=3840; framerate=60") == !config.pi3);
     assert(supports(R"(video/mp4; codecs="avc1.640028, mp4a.40.2"; width=1920; height=1080; framerate=29.97)"));
     assert(!supports("video/mp4; codecs=avc1.640028; width=3840"));
+    // YouTube asks for an impossible rate too: a yes to it makes YouTube hide
+    // every format above 32 fps.
+    for (const char* codec : {"video/webm; codecs=\"vp9\"", "video/mp4; codecs=\"av01.0.05M.08\""}) {
+        std::string mime(codec);
+        assert(supports((mime + "; framerate=30").c_str()) == !config.pi3);
+        assert(supports((mime + "; width=1920; height=1080; framerate=60").c_str()) == !config.pi3);
+        assert(!supports((mime + "; framerate=9999").c_str()));
+    }
     assert(supports("video/mp4; codecs=avc1.64002A; framerate=60") == !config.pi3);
     assert(!supports("video/mp4; codecs=avc1.64002A; framerate=120"));
     assert(!supports("video/mp4; codecs=avc1.6E0028"));

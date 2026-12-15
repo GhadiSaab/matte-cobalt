@@ -529,9 +529,12 @@ SbMediaSupportType SbMediaCanPlayMimeAndKeySystem(const char* mime, const char* 
     auto container = trim(text.substr(0,text.find(';')));
     bool video = container == "video/mp4" || container == "video/webm";
     if (!video && container != "audio/mp4") return kSbMediaSupportTypeNotSupported;
-    if (video && (g_matte_pi3 || text.find("avc1") != View::npos)) {
-        if (container != "video/mp4") return kSbMediaSupportTypeNotSupported;
-        // Limit clear AVC to 1080p60, or 1080p30 on Pi 3.
+    if (video) {
+        const bool avc = g_matte_pi3 || text.find("avc1") != View::npos;
+        if (avc && container != "video/mp4") return kSbMediaSupportTypeNotSupported;
+        // Limit clear AVC to 1080p60, or 1080p30 on Pi 3. Every codec has a
+        // frame rate limit: YouTube asks for 9999 fps as well, and hides all
+        // formats above 32 fps from a device that says yes.
         View params = text;
         while (params.find(';') != View::npos) {
             params.remove_prefix(params.find(';') + 1);
@@ -539,8 +542,8 @@ SbMediaSupportType SbMediaCanPlayMimeAndKeySystem(const char* mime, const char* 
             auto eq = field.find('=');
             if (eq == View::npos) continue;
             auto key = trim(field.substr(0, eq));
-            int limit = key == "width" ? 1920 : key == "height" ? 1080 :
-                        key == "framerate" ? (g_matte_pi3 ? 30 : 60) : 0;
+            int limit = key == "framerate" ? (g_matte_pi3 ? 30 : 60) :
+                        !avc ? 0 : key == "width" ? 1920 : key == "height" ? 1080 : 0;
             if (!limit) continue;
             auto value = trim(field.substr(eq + 1));
             if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
