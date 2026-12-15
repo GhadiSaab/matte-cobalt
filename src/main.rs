@@ -427,8 +427,16 @@ fn main() {
     let (max_w, max_h) = if pi3 { (1920, 1080) } else { (3840, 2160) };
     let (render_w, render_h) = render::size(w, h, profile);
     // Keep the allocated UI surface stable across display mode changes.
+    // YouTube offers no quality above the screen size it is told. Report 4K
+    // whatever the TV, as Matte scales the video down to fit; a Pi 3 can't
+    // decode that much and keeps the TV's own size.
     let output_ratio = |w: u32, h: u32| {
-        (w.min(max_w) as f32 / render_w as f32).min(h.min(max_h) as f32 / render_h as f32)
+        let (w, h) = if pi3 {
+            (w.min(max_w), h.min(max_h))
+        } else {
+            (max_w, max_h)
+        };
+        (w as f32 / render_w as f32).min(h as f32 / render_h as f32)
     };
     let video_ratio = output_ratio(w, h);
     let mut pending_ratio = None;
