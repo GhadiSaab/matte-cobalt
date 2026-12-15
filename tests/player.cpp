@@ -63,6 +63,22 @@ int main(int argc, char**) {
     SbEventSchedule([](void* id) { SbEventCancel(*static_cast<SbEventId*>(id)); }, &other, 0);
     other = SbEventSchedule([](void*) { assert(false); }, nullptr, 0);
     matte_cobalt_dispatch();
+    // Check both sides of the HD boundary, including a return to HD.
+    constexpr int MiB = 1024 * 1024;
+    for (auto codec : {kSbMediaVideoCodecVp9, kSbMediaVideoCodecAv1}) {
+        auto check_budget = [&](int width, int height, int bits, int expected) {
+            assert(SbMediaGetVideoBufferBudget(codec, width, height, bits) ==
+                   (config.pi3 ? 16 : expected) * MiB);
+        };
+        check_budget(1280, 720, 8, 30);
+        check_budget(1920, 1080, 10, 30);
+        check_budget(1921, 1080, 8, 100);
+        check_budget(1920, 1081, 10, 160);
+        check_budget(2560, 1440, 8, 100);
+        check_budget(3840, 2160, 8, 100);
+        check_budget(3840, 2160, 10, 160);
+        check_budget(1920, 1080, 8, 30);
+    }
     auto supports = [](const char* mime) {
         return SbMediaCanPlayMimeAndKeySystem(mime, "") == kSbMediaSupportTypeProbably;
     };

@@ -603,7 +603,14 @@ int64_t SbMediaGetBufferGarbageCollectionDurationThreshold() { return 170 * 1000
 int SbMediaGetBufferPadding() { return 0; }
 int SbMediaGetInitialBufferCapacity() { return 16 * 1024 * 1024; }
 int SbMediaGetProgressiveBufferBudget(SbMediaVideoCodec, int, int, int) { return 12 * 1024 * 1024; }
-int SbMediaGetVideoBufferBudget(SbMediaVideoCodec, int, int, int) { return (g_matte_pi3 ? 16 : 30) * 1024 * 1024; }
+// Evergreen collects compressed video against this limit. Give UHD segments
+// more room while keeping the existing budgets on Pi 3 and through 1080p.
+int SbMediaGetVideoBufferBudget(SbMediaVideoCodec, int width, int height, int bits_per_pixel) {
+    constexpr int MiB = 1024 * 1024;
+    if (g_matte_pi3) return 16 * MiB;
+    if (width <= 1920 && height <= 1080) return 30 * MiB;
+    return (bits_per_pixel <= 8 ? 100 : 160) * MiB;
+}
 bool SbMediaIsBufferPoolAllocateOnDemand() { return true; }
 
 SbPlayer SbPlayerCreate(SbWindow, const SbPlayerCreationParam* param,

@@ -61,6 +61,9 @@ Cobalt handles the application, downloads and demuxing. The punch-out player
 feeds clear video and AAC audio to Matte via IVF and ADTS pipes. Pi 3 uses
 H.264 up to 1080p30. Other boards accept VP9, AV1 and MP4 H.264 up to
 level 4.2 (1080p60 for AVC).
+On boards other than Pi 3, Evergreen can buffer up to 30 MiB of compressed
+video through 1080p. Above 1080p the budget rises to 100 MiB for 8-bit
+video and 160 MiB for higher bit depths. The pool grows on demand.
 Matte selects its available decoding path and displays the picture underneath
 the transparent UI. Use the matching Matte checkout with OpenStream,
 StreamBounds and progress events for positioned video and frame-drop counts.
