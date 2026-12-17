@@ -75,7 +75,11 @@ jobs:
           docker build -t matte-web-dev - < tools/ci-base.Dockerfile
           docker build -t matte-cobalt-dev - < Dockerfile.dev
       - name: Build and sign both architectures
-        run: sh tools/multi.sh ../sysroots/x86-64 ../sysroots/aarch64
+        # The build container runs as root: dist/multi, where the runner
+        # writes the manifests and layouts, is made by the runner first.
+        run: |
+          mkdir -p dist/multi
+          sh tools/multi.sh ../sysroots/x86-64 ../sysroots/aarch64
       - name: Release notes
         run: |
           ver=${GITHUB_REF_NAME#v}
