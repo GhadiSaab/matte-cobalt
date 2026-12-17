@@ -26,9 +26,12 @@ for arch in x86_64 aarch64; do
     rm -rf "$stage"
     mkdir -p "$stage/lib"
     case "$arch" in
-        x86_64) loader=ld-linux-x86-64.so.2; core=evergreen/unpacked; bin=target/multi/release; ln -s lib "$stage/lib64" ;;
+        x86_64) loader=ld-linux-x86-64.so.2; core=evergreen/unpacked; bin=target/multi/release ;;
         aarch64) loader=ld-linux-aarch64.so.1; core=target/multi/arm-core; bin=target/multi/aarch64-unknown-linux-gnu/release ;;
     esac
+    # Matte's glibc (Buildroot) searches only /lib64 and /usr/lib64 on both
+    # architectures, as on the box's rootfs where /lib64 links to /lib.
+    ln -s lib "$stage/lib64"
     install -D -m 0755 "$bin/matte-cobalt" "$stage/app/bin/matte-cobalt"
     sh tools/stage-core.sh "$stage" "$core"
     for lib in "$loader" libc.so.6 libm.so.6 libdl.so.2 libpthread.so.0 librt.so.1 libresolv.so.2 libnss_dns.so.2 libnss_files.so.2 libgcc_s.so.1 libstdc++.so.6; do
