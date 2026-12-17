@@ -102,6 +102,14 @@ script above remains useful for local development.
 sh tools/multi.sh ../tvos/output/intel/target ../tvos/output/rpi3/target
 ```
 
+Releases are automatic: after each push to main with a `feat` or `fix`
+commit (anything but chore, ci, docs, style, test, refactor or build),
+`.github/workflows/auto-release.yml` bumps the patch version in
+`manifest.json`, tags it, and `release.yml` runs `tools/multi.sh` against
+the Bootlin glibc sysroots Matte's images use, signs with the
+`MATTE_APP_KEY` secret and publishes the index to ghcr as `latest`. To
+release by hand, bump `manifest.json` and push the tag.
+
 The OCI artifact carries `assets/banner.png`, Cobalt's tile on Matte's Home
 and in the Store: a play button on Cobalt's red, drawn like Matte's own
 apps. `tools/art.py` regenerates it and `assets/icon.png` from the colour in

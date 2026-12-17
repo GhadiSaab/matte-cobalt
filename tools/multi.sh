@@ -11,6 +11,24 @@ if [ ! -f "$crx" ]; then
     mv "$crx.tmp" "$crx"
 fi
 echo "b99b71232af3a4f9af64cb22ace558739604f98c87ea783613f469409e3758e3  $crx" | sha256sum -c -
+# The x86-64 Evergreen core and Cobalt's Starboard sources, fetched when
+# missing (as on a CI runner) from the same pinned 25.lts.60 release.
+if [ ! -d evergreen/unpacked ]; then
+    crx=evergreen/cobalt.crx
+    if [ ! -f "$crx" ]; then
+        curl -fLSs --retry 3 https://github.com/youtube/cobalt/releases/download/25.lts.60/cobalt_evergreen_5.60.2_x64_sbversion-16_release.crx -o "$crx.tmp"
+        mv "$crx.tmp" "$crx"
+    fi
+    echo "0230e95477b2203cb09bdd6efc8f7a1834d5e81f6479795a68e2f5156d8699b7  $crx" | sha256sum -c -
+    python3 -m zipfile -e "$crx" evergreen/unpacked.tmp
+    mv evergreen/unpacked.tmp evergreen/unpacked
+fi
+if [ ! -d starboard-ref/starboard ]; then
+    rm -rf starboard-ref
+    git clone -q --depth 1 --branch 25.lts.60 --filter=blob:none --sparse \
+        https://github.com/youtube/cobalt.git starboard-ref
+    git -C starboard-ref sparse-checkout set starboard
+fi
 docker build -t matte-cobalt-arm64 - < Dockerfile.arm64
 cache=$PWD/.cargo-cache
 if [ -d ../matte-web/.cargo-cache ]; then cache=$(cd ../matte-web/.cargo-cache && pwd); fi

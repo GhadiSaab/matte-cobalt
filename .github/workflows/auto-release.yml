@@ -1,0 +1,37 @@
+# After each push to main with a feature or a fix in it, tools/auto-release.sh
+# bumps the patch version and tags it, and release.yml builds and publishes
+# that tag. A push made with the workflow token starts no workflow, so the
+# release is dispatched on the tag; the release commit itself starts nothing.
+name: Auto-release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Bump, tag and dispatch the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          next=$(tools/auto-release.sh)
+          [ -n "$next" ] || exit 0
+          git push --atomic origin HEAD:main "v$next"
+          gh workflow run release.yml --ref "v$next"
+          echo "Released v$next" >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,106 @@
+# Builds, signs and publishes a Cobalt release: on a tag vX.Y.Z pushed by
+# hand, or dispatched on one by auto-release.yml after each feature or fix.
+#
+# tools/multi.sh builds both architectures against Matte's own glibc: the
+# sysroots of the Bootlin toolchains Matte's Buildroot uses (the same
+# libraries as the images), checked against Buildroot's hashes. It signs
+# with the app key, from the MATTE_APP_KEY secret, whose public half is the
+# one in matte-repo.toml. The OCI index goes to ghcr as X.Y.Z and latest,
+# what Matte's App Store installs; the layout is attached to the release.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A tag is released once: never cancel a release half-way.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      packages: write
+    env:
+      BOOTLIN: https://toolchains.bootlin.com/downloads/releases/toolchains
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: The tag matches manifest.json
+        run: |
+          ver=$(jq -r .version manifest.json)
+          [ "v$ver" = "$GITHUB_REF_NAME" ] || { echo "manifest.json says $ver, the tag $GITHUB_REF_NAME" >&2; exit 1; }
+      - name: Matte's SDK and matte-appctl
+        run: git clone -q --depth 1 https://github.com/RichardDorian/Matte.git ../tvos
+      - name: Matte's glibc (Bootlin glibc stable 2026.08-1, as Buildroot pins it)
+        run: |
+          mkdir -p ../sysroots
+          while read -r arch sum; do
+            name=$arch--glibc--stable-2026.08-1
+            curl -fLSs --retry 3 "$BOOTLIN/$arch/tarballs/$name.tar.xz" -o "../sysroots/$name.tar.xz"
+            echo "$sum  ../sysroots/$name.tar.xz" | sha256sum -c -
+            tar -xJf "../sysroots/$name.tar.xz" -C ../sysroots --wildcards "$name/*/sysroot/*"
+            rm "../sysroots/$name.tar.xz"
+            ln -s "$(cd ../sysroots/$name/*-buildroot-linux-gnu/sysroot && pwd)" "../sysroots/$arch"
+          done <<'SUMS'
+          x86-64 cde893afab04ac7dcd15c46aac214ff550441b982536124c88a71146a0eeedd3
+          aarch64 0213efac9b5577f20d58de9431960a191347ffc2257b27ffe7250522bf1f7867
+          SUMS
+      - name: The app key, checked against matte-repo.toml
+        env:
+          MATTE_APP_KEY: ${{ secrets.MATTE_APP_KEY }}
+        run: |
+          mkdir -p dist/keys
+          umask 077
+          printf '%s\n' "$MATTE_APP_KEY" > dist/keys/key.pem
+          openssl pkey -in dist/keys/key.pem -pubout > dist/keys/key.pub
+          grep -A3 -- '-----BEGIN PUBLIC KEY-----' matte-repo.toml | head -4 | diff - dist/keys/key.pub
+      - name: Build images
+        run: |
+          docker build -t matte-web-dev - < tools/ci-base.Dockerfile
+          docker build -t matte-cobalt-dev - < Dockerfile.dev
+      - name: Build and sign both architectures
+        run: sh tools/multi.sh ../sysroots/x86-64 ../sysroots/aarch64
+      - name: Release notes
+        run: |
+          ver=${GITHUB_REF_NAME#v}
+          prev=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          {
+            echo "Cobalt $ver for Matte, on x86-64 and ARM64 (Raspberry Pi 3, 4 and 5). GPU acceleration is required."
+            echo
+            git log --no-merges --format='- %s' "${prev:+$prev..}$GITHUB_REF_NAME" |
+              grep -Ev '^- (chore|ci|docs|style|test|refactor|build)(\([^)]*\))?!?:' || true
+            echo
+            echo "Install from Matte's App Store, or pull \`ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/matte-cobalt:$ver\`. The signed OCI layout for both architectures is attached as \`cobalt-oci.tar\`: an index with \`amd64\` and \`arm64\` manifests, each signed by digest."
+            echo
+            echo "SHA-256 \`$(sha256sum dist/multi/cobalt-oci.tar | cut -d' ' -f1)\`"
+          } > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: oras-project/setup-oras@v1
+      - name: Push the signed index and its signatures to ghcr, as latest
+        run: |
+          REPO=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/matte-cobalt
+          VER=${GITHUB_REF_NAME#v}
+          echo "${{ github.token }}" | oras login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          rm -rf oci && tar -xf dist/multi/cobalt-oci.tar
+          jq -er '.manifests[].annotations["org.opencontainers.image.ref.name"] | select(endswith(".sig"))' oci/index.json |
+          while read -r sig; do
+            oras cp --from-oci-layout "oci:$sig" "$REPO:$sig"
+          done
+          oras cp --from-oci-layout "oci:$VER" "$REPO:$VER"
+          oras tag "$REPO:$VER" latest
+          echo "Pushed $REPO:$VER ($(oras resolve "$REPO:$VER")), tagged latest" >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/multi/cobalt-oci.tar --title "Cobalt $GITHUB_REF_NAME" --notes-file notes.md --verify-tag
