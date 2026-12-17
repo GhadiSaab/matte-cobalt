@@ -41,7 +41,12 @@ jobs:
           ver=$(jq -r .version manifest.json)
           [ "v$ver" = "$GITHUB_REF_NAME" ] || { echo "manifest.json says $ver, the tag $GITHUB_REF_NAME" >&2; exit 1; }
       - name: Matte's SDK and matte-appctl
-        run: git clone -q --depth 1 https://github.com/RichardDorian/Matte.git ../tvos
+        run: |
+          git clone -q --depth 1 https://github.com/RichardDorian/Matte.git ../tvos
+          # Cargo.lock records the version of Matte's path crates (matte-sdk,
+          # matte-api) as the checkout it was made with says; follow main's.
+          cargo update --workspace
+          git diff --stat Cargo.lock
       - name: Matte's glibc (Bootlin glibc stable 2026.08-1, as Buildroot pins it)
         run: |
           mkdir -p ../sysroots
