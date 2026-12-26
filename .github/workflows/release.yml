@@ -1,5 +1,5 @@
 # Builds, signs and publishes a Cobalt release: on a tag vX.Y.Z pushed by
-# hand, or dispatched on one by auto-release.yml after each feature or fix.
+# hand, or dispatched on one to run it again.
 #
 # tools/multi.sh builds both architectures against Matte's own glibc: the
 # sysroots of the Bootlin toolchains Matte's Buildroot uses (the same
