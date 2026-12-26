@@ -152,7 +152,8 @@ struct FrameBuf {
     pending_dmabuf: Option<PendingDmabuf>,
     /// The player's requests, for the main loop (which owns the App).
     stream: Vec<StreamCmd>,
-    bounds: Option<Rect>,
+    /// The video's place, and when the first change not yet applied came.
+    bounds: Option<(Rect, Instant)>,
 }
 
 extern "C" fn on_cobalt_frame(user_data: *mut c_void, rgba: *const u8, width: u32, height: u32) {
@@ -249,11 +250,51 @@ extern "C" fn on_cobalt_stream(
     wake();
 }
 
+/// How long a new place for the video waits for the frame drawn with it. A
+/// still page may draw none.
+const BOUNDS_WAIT: Duration = Duration::from_millis(100);
+
 // Coalesce animation updates until the next graphics swap.
 extern "C" fn on_bounds(user_data: *mut c_void, x: i32, y: i32, w: i32, h: i32) {
     let fb = unsafe { &*(user_data as *const Mutex<FrameBuf>) };
     let mut guard = fb.lock().unwrap();
-    guard.bounds = render::bounds((guard.width, guard.height), (x, y, w, h));
+    let since = guard.bounds.as_ref().map(|(_, since)| *since);
+    guard.bounds = render::bounds((guard.width, guard.height), (x, y, w, h))
+        .map(|rect| (rect, since.unwrap_or_else(Instant::now)));
+    if since.is_none() && guard.bounds.is_some() {
+        wake(); // the main loop looks when they are due
+    }
+}
+
+/// When to apply the video's new place if no frame does first.
+fn bounds_due(fb: &Mutex<FrameBuf>) -> Option<Instant> {
+    let guard = fb.lock().unwrap();
+    guard.bounds.as_ref().map(|(_, since)| *since + BOUNDS_WAIT)
+}
+
+#[test]
+fn bounds_wait_from_the_first_change() {
+    let fb = Mutex::new(FrameBuf {
+        rgba: Vec::new(),
+        width: 1920,
+        height: 1080,
+        dirty: false,
+        attached: [false; 3],
+        superseded: 0,
+        pending_dmabuf: None,
+        stream: Vec::new(),
+        bounds: None,
+    });
+    let ud = std::ptr::from_ref(&fb) as *mut c_void;
+    assert_eq!(bounds_due(&fb), None);
+    on_bounds(ud, 0, 0, 960, 540);
+    let due = bounds_due(&fb).unwrap();
+    // An animation must not put it off for ever, and the last change wins.
+    std::thread::sleep(Duration::from_millis(2));
+    on_bounds(ud, 0, 0, 0, 0);
+    assert_eq!(bounds_due(&fb), Some(due));
+    let (rect, _) = fb.lock().unwrap().bounds.take().unwrap();
+    assert_eq!((rect.x, rect.y, rect.w, rect.h), (0, 0, 10000, 10000));
 }
 
 fn apply_bounds(app: &App, fb: &Mutex<FrameBuf>) {
@@ -264,7 +305,7 @@ fn apply_bounds(app: &App, fb: &Mutex<FrameBuf>) {
         }
         guard.bounds.take()
     };
-    if let Some(rect) = bounds {
+    if let Some((rect, _)) = bounds {
         if let Err(e) = app.stream_bounds(rect) {
             // Older shells play full screen and do not expose frame totals.
             eprintln!("[matte-cobalt] stream bounds unavailable: {e:?}");
@@ -697,7 +738,8 @@ fn main() {
             break;
         }
 
-        let deadline = Instant::now() + Duration::from_micros(unsafe { matte_cobalt_dispatch() });
+        let mut deadline =
+            Instant::now() + Duration::from_micros(unsafe { matte_cobalt_dispatch() });
 
         let cmds = std::mem::take(&mut frame_buf.lock().unwrap().stream);
         for cmd in cmds {
@@ -760,6 +802,14 @@ fn main() {
                     free = false;
                     frame_due = false;
                 }
+            }
+        }
+
+        if let Some(due) = bounds_due(frame_buf) {
+            if due <= Instant::now() {
+                apply_bounds(&app, frame_buf);
+            } else {
+                deadline = deadline.min(due);
             }
         }
 

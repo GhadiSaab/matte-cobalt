@@ -902,7 +902,10 @@ void SbPlayerSetVolume(SbPlayer player, double volume) {
 }
 
 void SbPlayerSetBounds(SbPlayer p, int, int x, int y, int width, int height) {
-    if (!SbPlayerIsValid(p) || width <= 0 || height <= 0) return;
+    if (!SbPlayerIsValid(p)) return;
+    // All zeros: the whole screen again (render::bounds).
+    const bool reset = x == 0 && y == 0 && width == 0 && height == 0;
+    if (!reset && (width <= 0 || height <= 0)) return;
     std::lock_guard<std::recursive_mutex> lk(p->mu);
     if (x == p->x && y == p->y && width == p->render_width && height == p->render_height) return;
     p->x = x;
