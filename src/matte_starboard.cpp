@@ -33,6 +33,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <thread>
@@ -84,6 +85,7 @@ static std::atomic<bool> g_stop_requested{false};
 static std::atomic<uint64_t> g_swap_count{0};
 static CobaltFrameCallback g_on_frame = nullptr;
 static CobaltDmabufCallback g_on_dmabuf = nullptr;
+static void (*g_on_offline)() = nullptr;
 static void* g_on_frame_ud = nullptr;
 CobaltStreamCallback g_matte_stream_cb = nullptr;
 void* g_matte_stream_ud = nullptr;
@@ -723,6 +725,46 @@ void SbWindowSetDefaultOptions(SbWindowOptions* options) {
 // ============================================================================
 // 5. System, Paths, CPU, TimeZone, Threads, File
 // ============================================================================
+// Evergreen can't load its page. It shows nothing itself: it asks the platform
+// to tell the viewer, and waits for an answer to try again (it spaces the tries
+// out) or to stop.
+struct ConnectionError {
+    SbSystemPlatformErrorCallback answer;
+    void* context;
+    SbEventId retry;
+};
+// Heap-allocated so Evergreen threads cannot race with static destructors at exit.
+static std::mutex& g_error_mu = *new std::mutex();
+static std::optional<ConnectionError>& g_error = *new std::optional<ConnectionError>();
+static std::atomic<bool> g_shown{true};
+// The page failed, and Evergreen has reached no server since: whatever it waits
+// for before trying again, there is no page to take the keys.
+static std::atomic<bool> g_page_failed{false};
+constexpr int64_t kRetryUs = 2000000;
+
+// Whether Evergreen waited for it.
+static bool answer_error(SbSystemPlatformErrorResponse response) {
+    std::optional<ConnectionError> error;
+    {
+        std::lock_guard<std::mutex> lk(g_error_mu);
+        error.swap(g_error);
+    }
+    if (!error) return false;
+    SbEventCancel(error->retry);
+    error->answer(response, error->context);
+    return true;
+}
+
+// Try again by itself once there is a network, and someone to see the page.
+static void retry_connection(void*) {
+    if (g_shown && !SbSystemNetworkIsDisconnected()) {
+        answer_error(kSbSystemPlatformErrorResponsePositive);
+        return;
+    }
+    std::lock_guard<std::mutex> lk(g_error_mu);
+    if (g_error) g_error->retry = SbEventSchedule(retry_connection, nullptr, kRetryUs);
+}
+
 extern "C" {
 bool SbSystemGetPath(SbSystemPathId path_id, char* out_path, int path_size) {
     if (!out_path || path_size <= 0) return false;
@@ -793,7 +835,66 @@ int64_t SbSystemGetTotalGPUMemory() { return 512LL * 1024 * 1024; }
 int64_t SbSystemGetUsedGPUMemory() { return 0; }
 bool SbSystemHasCapability(SbSystemCapabilityId /*id*/) { return false; }
 void SbSystemHideSplashScreen() {}
-bool SbSystemNetworkIsDisconnected() { return false; }
+// No interface is up with a non-link-local address, or (when /proc/net routes
+// are readable) no up default route exists. Not knowing counts as connected.
+static int has_default_route() {
+    bool readable = false;
+    if (auto* f = fopen("/proc/net/route", "re")) {
+        readable = true;
+        char line[256];
+        if (fgets(line, sizeof line, f)) {  // header
+            while (fgets(line, sizeof line, f)) {
+                char iface[64];
+                unsigned long dest = 1;
+                unsigned flags = 0;
+                if (std::sscanf(line, "%63s %lx %*x %x", iface, &dest, &flags) == 3 &&
+                    std::strcmp(iface, "lo") != 0 && dest == 0 && (flags & 1u)) {
+                    fclose(f);
+                    return 1;
+                }
+            }
+        }
+        fclose(f);
+    }
+    if (auto* f = fopen("/proc/net/ipv6_route", "re")) {
+        readable = true;
+        char line[256];
+        while (fgets(line, sizeof line, f)) {
+            char dest[40], iface[64];
+            unsigned prefix = 1, flags = 0;
+            if (std::sscanf(line, "%39s %x %*s %*x %*s %*x %*x %*x %x %63s",
+                            dest, &prefix, &flags, iface) == 4 &&
+                std::strcmp(iface, "lo") != 0 && prefix == 0 &&
+                std::strcmp(dest, "00000000000000000000000000000000") == 0 &&
+                (flags & 1u)) {
+                fclose(f);
+                return 1;
+            }
+        }
+        fclose(f);
+    }
+    return readable ? 0 : -1;
+}
+bool SbSystemNetworkIsDisconnected() {
+    struct ifaddrs* all = nullptr;
+    if (getifaddrs(&all) != 0) return false;
+    bool connected = false;
+    for (auto* p = all; p && !connected; p = p->ifa_next) {
+        constexpr unsigned up = IFF_UP | IFF_RUNNING;
+        if (!p->ifa_addr || (p->ifa_flags & IFF_LOOPBACK) || (p->ifa_flags & up) != up) continue;
+        if (p->ifa_addr->sa_family == AF_INET) {
+            auto* a = reinterpret_cast<const struct sockaddr_in*>(p->ifa_addr);
+            connected = (ntohl(a->sin_addr.s_addr) >> 16) != 0xa9fe;  // 169.254/16
+        } else if (p->ifa_addr->sa_family == AF_INET6) {
+            auto* a = reinterpret_cast<const struct sockaddr_in6*>(p->ifa_addr);
+            connected = !IN6_IS_ADDR_LINKLOCAL(&a->sin6_addr);
+        }
+    }
+    freeifaddrs(all);
+    if (!connected) return true;
+    int route = has_default_route();
+    return route == 0;
+}
 void SbSystemRequestConceal() {}
 void SbSystemRequestFreeze() {}
 void SbSystemRequestStop(int /*error_level*/) { g_stop_requested.store(true); if (g_wake) g_wake(); }
@@ -837,7 +938,18 @@ uint64_t SbSystemGetRandomUInt64() {
 int SbSystemGetStack(void** /*out_stack*/, int /*stack_size*/) { return 0; }
 bool SbSystemSymbolize(const void* /*address*/, char* /*out_buffer*/, int /*buffer_size*/) { return false; }
 const void* SbSystemGetExtension(const char* /*name*/) { return nullptr; }
-bool SbSystemRaisePlatformError(SbSystemPlatformErrorType /*type*/, SbSystemPlatformErrorCallback /*cb*/, void* /*ud*/) { return false; }
+bool SbSystemRaisePlatformError(SbSystemPlatformErrorType type, SbSystemPlatformErrorCallback callback, void* user_data) {
+    if (type != kSbSystemPlatformErrorTypeConnectionError) return false;
+    g_page_failed.store(true, std::memory_order_release);
+    if (callback) {
+        std::lock_guard<std::mutex> lk(g_error_mu);
+        if (g_error) return false;  // one at a time
+        g_error = {callback, user_data, SbEventSchedule(retry_connection, nullptr, kRetryUs)};
+    }
+    std::fprintf(stderr, "[matte-cobalt] can't load the page\n");
+    if (g_on_offline) g_on_offline();
+    return true;
+}
 bool SbSystemSignWithCertificationSecretKey(const uint8_t* /*msg*/, size_t /*len*/, uint8_t* /*digest*/, size_t /*dlen*/) { return false; }
 
 bool SbCPUFeaturesGet(SbCPUFeatures* features) {
@@ -1075,7 +1187,9 @@ bool SbSocketIsConnected(SbSocket s) {
     if (!SbSocketIsValid(s)) return false;
     struct sockaddr_storage ss;
     socklen_t len = sizeof(ss);
-    return getpeername(s->fd, reinterpret_cast<struct sockaddr*>(&ss), &len) == 0;
+    if (getpeername(s->fd, reinterpret_cast<struct sockaddr*>(&ss), &len) != 0) return false;
+    if (s->protocol == kSbSocketProtocolTcp) g_page_failed.store(false, std::memory_order_release);
+    return true;
 }
 bool SbSocketIsConnectedAndIdle(SbSocket s) {
     if (!SbSocketIsConnected(s)) return false;
@@ -1331,11 +1445,13 @@ bool matte_cobalt_start(const CobaltConfig* cfg) {
     g_wake = cfg->wake;
     g_on_frame = cfg->on_frame;
     g_on_dmabuf = cfg->on_dmabuf;
+    g_on_offline = cfg->on_offline;
     g_on_frame_ud = cfg->user_data;
     g_matte_stream_cb = cfg->on_stream;
     g_matte_stream_ud = cfg->user_data;
     g_matte_bounds = cfg->on_bounds;
     g_stop_requested.store(false);
+    g_page_failed.store(false, std::memory_order_release);
 
     if (!g_render_node.empty()) {
         if (!init_gbm()) return false;
@@ -1415,6 +1531,7 @@ static void resume_after_reveal(void*) {
 }
 
 void matte_cobalt_visibility(bool visible, bool suspended) {
+    g_shown = visible && !suspended;
     static int state = 0;
     // Matte ends the stream of a covered app. Conceal makes Evergreen drop its
     // player and Reveal makes a new one at the same place; Blur alone would
@@ -1463,6 +1580,16 @@ void matte_cobalt_video_ratio(float ratio) {
 }
 
 void matte_cobalt_send_key(int sb_key) {
+    // Without a page nothing in Evergreen listens: OK tries again, Back leaves
+    // (also while Evergreen waits between two tries, with no error to answer).
+    if (sb_key == kSbKeyReturn && answer_error(kSbSystemPlatformErrorResponsePositive)) return;
+    if (sb_key == kSbKeyEscape) {
+        bool had_error = answer_error(kSbSystemPlatformErrorResponseNegative);
+        if (had_error || g_page_failed.load(std::memory_order_acquire)) {
+            SbSystemRequestStop(0);
+            return;
+        }
+    }
     if (!g_cobalt_event_handle || !SbWindowIsValid(g_active_window)) return;
     interactive_ui();
     for (SbInputEventType t : {kSbInputEventTypePress, kSbInputEventTypeUnpress}) {

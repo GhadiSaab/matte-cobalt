@@ -4,7 +4,7 @@ use std::ffi::{c_char, c_int, c_void, CString};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{atomic, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const SB_KEY_RETURN: c_int = 0x0D;
@@ -79,6 +79,7 @@ struct CobaltConfig {
     on_dmabuf: Option<CobaltDmabufCallback>,
     on_stream: Option<CobaltStreamCallback>,
     on_bounds: extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int),
+    on_offline: extern "C" fn(),
     user_data: *mut c_void,
 }
 
@@ -570,6 +571,16 @@ fn watch_links_become_queries() {
 
 const GPU_REQUIRED: &str = "Cobalt needs GPU acceleration. Enable 3D graphics and try again.";
 
+const OFFLINE: &str =
+    "Cobalt can’t connect. Check the network in Settings, or press Back to leave.";
+
+/// Evergreen couldn't load the page, and the viewer isn't told yet.
+static PAGE_FAILED: atomic::AtomicBool = atomic::AtomicBool::new(false);
+extern "C" fn on_offline() {
+    PAGE_FAILED.store(true, atomic::Ordering::Release);
+    wake();
+}
+
 fn launch_error(app: &App, message: &str, detail: impl std::fmt::Debug) {
     eprintln!("[matte-cobalt] {message} {detail:?}");
     if let Err(err) = app.notify(message, matte_sdk::Tone::Warning, true) {
@@ -713,6 +724,7 @@ fn main() {
         on_dmabuf: (!software).then_some(on_cobalt_dmabuf),
         on_stream: Some(on_cobalt_stream),
         on_bounds,
+        on_offline,
         user_data: cb_ptr as *mut c_void,
     };
 
@@ -728,6 +740,7 @@ fn main() {
     follow_player(&app);
 
     let (mut free, mut frame_due) = (true, true);
+    let mut told_offline: Option<Instant> = None;
 
     'run: loop {
         if TERM.load(Ordering::Acquire) {
@@ -744,6 +757,16 @@ fn main() {
         let cmds = std::mem::take(&mut frame_buf.lock().unwrap().stream);
         for cmd in cmds {
             run_stream(&app, cmd);
+        }
+
+        // Each new try may fail too: a reminder now and then is enough.
+        if PAGE_FAILED.swap(false, atomic::Ordering::Acquire)
+            && told_offline.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            let first = told_offline.replace(Instant::now()).is_none();
+            if let Err(e) = app.notify(OFFLINE, matte_sdk::Tone::Warning, first) {
+                eprintln!("[matte-cobalt] notification failed: {e:?}");
+            }
         }
 
         if let Some(ref mut gs) = gpu_surface {
