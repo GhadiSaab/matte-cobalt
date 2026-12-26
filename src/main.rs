@@ -373,6 +373,50 @@ fn map_action(name: &str) -> Option<c_int> {
 
 const TV_URL: &str = "https://www.youtube.com/tv";
 
+/// The link with its scheme and host as YouTube writes them. Matte routes
+/// `HTTPS://WWW.YouTube.com:443/tv` here too: a URI's scheme and host have no
+/// case, and 443 is the port https has anyway.
+fn canonical_origin(uri: String) -> String {
+    let Some((scheme, rest)) = uri.split_once("://") else {
+        return uri;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, tail) = rest.split_at(end);
+    let host = host.strip_suffix(":443").unwrap_or(host);
+    if scheme.eq_ignore_ascii_case("https") && host.eq_ignore_ascii_case("www.youtube.com") {
+        format!("https://www.youtube.com{tail}")
+    } else {
+        uri
+    }
+}
+
+#[test]
+fn origins_in_any_case_and_with_the_port() {
+    for origin in [
+        "https://www.youtube.com",
+        "HTTPS://WWW.YOUTUBE.COM",
+        "https://www.youtube.com:443",
+        "Https://www.YouTube.com:443",
+    ] {
+        // What follows the host has a case, and keeps it.
+        let uri = canonical_origin(format!("{origin}/tv?v=AbC"));
+        assert_eq!(uri, "https://www.youtube.com/tv?v=AbC");
+        assert!(launch_uri(&uri));
+    }
+    for other in [
+        "http://www.youtube.com/tv",
+        "https://www.youtube.com:8443/tv",
+        "https://www.youtube.com:443:443/tv",
+        "https://me@www.youtube.com/tv",
+        "https://www.youtube.com.example.org/tv",
+        "https://example.org/https://www.youtube.com/tv",
+        "https://WWW.YOUTUBE.COM/TV",
+        "tv",
+    ] {
+        assert!(!launch_uri(&canonical_origin(other.into())), "{other}");
+    }
+}
+
 fn launch_uri(uri: &str) -> bool {
     if uri.contains('\0') {
         return false;
@@ -413,7 +457,12 @@ fn main() {
         match app.next_event() {
             Some(Event::Resize(w, h)) if w > 0 && h > 0 => break (w, h),
             Some(Event::Open(Intent::Launch)) => {}
-            Some(Event::Open(Intent::Uri(uri))) if launch_uri(&uri) => initial_url = uri,
+            Some(Event::Open(Intent::Uri(uri))) => {
+                let uri = canonical_origin(uri);
+                if launch_uri(&uri) {
+                    initial_url = uri;
+                }
+            }
             Some(Event::Closed | Event::Stop) | None => return,
             _ => {}
         }
@@ -653,8 +702,11 @@ fn main() {
                     pending_ratio = Some(output_ratio(w, h));
                 }
                 Event::Open(Intent::Launch) => {}
-                Event::Open(Intent::Uri(uri)) if launch_uri(&uri) => {
-                    pending_link = CString::new(uri).ok();
+                Event::Open(Intent::Uri(uri)) => {
+                    let uri = canonical_origin(uri);
+                    if launch_uri(&uri) {
+                        pending_link = CString::new(uri).ok();
+                    }
                 }
                 Event::Action(name) if visible && !suspended => {
                     if let Some(key) = map_action(&name) {
