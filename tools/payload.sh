@@ -1,5 +1,7 @@
 #!/bin/sh
 # Assemble matte-cobalt's sandboxed OCI rootfs into dist/payload-x86_64/
+# payload.sh [matte target] [matte checkout]: ../tvos and its Intel target if
+# not given.
 # Prototype (poc/punch-out): Matte's player plays the video. The UI is drawn
 # on the GPU (the `gpu` permission: Matte's Mesa mounted at /run/matte/gpu/lib,
 # none in the app); MATTE_COBALT_CPU_UI=1 draws it on the CPU instead, with
@@ -7,7 +9,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-matte_target=${1:-../tvos/output/intel/target}
+matte=$(cd "${2:-../tvos}" && pwd)
+matte_target=${1:-$matte/output/intel/target}
 matte_target=$(cd "$matte_target" && pwd)
 matte_staging=$(cd "$(dirname "$matte_target")/staging" && pwd)
 
@@ -23,7 +26,7 @@ docker run --rm -i $mount_cache -e CARGO_HOME="$cargo_cache" \
     -e MATTE_COBALT_PLAYER="${MATTE_COBALT_PLAYER:-punch-out}" \
     -e MATTE_COBALT_CPU_UI="${MATTE_COBALT_CPU_UI:-}" \
     -v "$PWD:/work" \
-    -v "$(cd ../tvos && pwd):/tvos:ro" \
+    -v "$matte:/tvos:ro" \
     -v "$matte_target:/matte-target:ro" \
     -v "$matte_staging:/matte-staging:ro" \
     matte-cobalt-dev sh -eu <<'EOF'
