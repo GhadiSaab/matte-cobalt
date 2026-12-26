@@ -486,6 +486,47 @@ fn only_tv_links() {
     assert!(!launch_uri("https://www.youtube.com/tv\0"));
 }
 
+/// YouTube reads a link given to it while it runs from the query only
+/// (`/tv?v=x`). The address it shows itself, `/tv#/watch?v=x`, opens nothing
+/// and leaves a playing video black: write it as the query.
+fn query_link(uri: &str) -> String {
+    let Some((page, watch)) = uri.split_once("#/watch") else {
+        return uri.into();
+    };
+    if !matches!(watch.as_bytes().first(), None | Some(b'?')) {
+        return uri.into();
+    }
+    let (path, query) = page.split_once('?').unwrap_or((page, ""));
+    let path = path.trim_end_matches('/');
+    let watch = watch.trim_start_matches('?');
+    match (query, watch) {
+        ("", "") => path.into(),
+        ("", q) | (q, "") => format!("{path}?{q}"),
+        (q, w) => format!("{path}?{q}&{w}"),
+    }
+}
+
+#[test]
+fn watch_links_become_queries() {
+    for (from, to) in [
+        ("#/watch?v=AbC", "?v=AbC"),
+        ("/#/watch?v=AbC&t=30", "?v=AbC&t=30"),
+        ("?launch=voice#/watch?v=AbC", "?launch=voice&v=AbC"),
+        ("?v=AbC#/watch", "?v=AbC"),
+        ("#/watch", ""),
+        // Not a video's address: as they are.
+        ("?v=AbC", "?v=AbC"),
+        ("", ""),
+        ("#/watchlist?v=AbC", "#/watchlist?v=AbC"),
+        ("#/browse?c=AbC", "#/browse?c=AbC"),
+    ] {
+        assert_eq!(
+            query_link(&format!("{TV_URL}{from}")),
+            format!("{TV_URL}{to}")
+        );
+    }
+}
+
 const GPU_REQUIRED: &str = "Cobalt needs GPU acceleration. Enable 3D graphics and try again.";
 
 fn launch_error(app: &App, message: &str, detail: impl std::fmt::Debug) {
@@ -608,7 +649,7 @@ fn main() {
     let font_cfg_dir = CString::new("/app/cobalt/fonts/config").unwrap();
     let cache_dir = CString::new("/cache/cobalt").unwrap();
     let storage_dir = CString::new("/data/cobalt").unwrap();
-    let url_c = CString::new(initial_url.as_str()).unwrap();
+    let url_c = CString::new(query_link(&initial_url)).unwrap();
     let render_node_c = render_node.as_deref().map(|s| CString::new(s).unwrap());
 
     let cfg = CobaltConfig {
@@ -786,6 +827,7 @@ fn main() {
                     unsafe { matte_cobalt_video_ratio(ratio) };
                 }
                 if let Some(uri) = pending_link.take() {
+                    let uri = CString::new(query_link(&uri.to_string_lossy())).unwrap();
                     unsafe { matte_cobalt_link(uri.as_ptr()) };
                 }
             }
