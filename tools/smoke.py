@@ -32,8 +32,11 @@ streams = {}
 attached = set()
 commits = []
 faults = set() if software else {"AttachDmabuf", "Commit"}
+if media:
+    faults.add('StreamPlay')  # once: not the end of the stream
 ready = threading.Event()
 reentered = threading.Event()
+failed = threading.Event()
 
 
 class Page(http.server.BaseHTTPRequestHandler):
@@ -49,6 +52,10 @@ class Page(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+            return
+        if self.path == '/failed':
+            failed.set()
+            self.end_headers()
             return
         js = self.path == '/tick.js'
         page = b"""<!doctype html><html><head><title>Test</title></head>
@@ -269,6 +276,7 @@ with tempfile.TemporaryDirectory() as root:
             assert any(t[0] == 255 and t[1] & 246 == 240
                        for t in tracks.get('audio_fd', []) if len(t) > 1024)
             assert dict(x=0, y=0, w=5000, h=5000) in positions
+            assert not failed.is_set(), 'a failed call ended the video'
             # Only the local, generated fixture is written for decoder checks.
             for key, filename in [('video_fd', 'out.ivf'), ('audio_fd', 'out.aac')]:
                 (Path('target/fixtures') / filename).write_bytes(max(tracks[key], key=len))

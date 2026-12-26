@@ -293,6 +293,8 @@ struct SbPlayerPrivate {
     bool replaced = false;
     // Ended events still to come for streams we replaced or closed.
     int stale_ends = 0;
+    // The numbers of its first stream and of the one now.
+    uint32_t first_stream = 0, stream = 0;
 
     // The clock: Matte's player's last word, and when it came.
     int64_t pos_us = 0;
@@ -315,10 +317,12 @@ std::mutex g_current_mu;
 SbPlayerPrivate* g_current = nullptr;
 // A close can be acknowledged after the next player has been created.
 int g_retired_ends = 0;
+std::atomic<uint32_t> g_streams{0};
 
-void stream_call(int op, int vfd = -1, int afd = -1, int64_t offset_ms = 0) {
+void stream_call(int op, int vfd = -1, int afd = -1, int64_t offset_ms = 0,
+                 uint32_t stream = 0) {
     if (g_matte_stream_cb) {
-        g_matte_stream_cb(g_matte_stream_ud, op, vfd, afd, offset_ms);
+        g_matte_stream_cb(g_matte_stream_ud, op, vfd, afd, offset_ms, stream);
     } else {
         if (vfd >= 0) ::close(vfd);
         if (afd >= 0) ::close(afd);
@@ -400,7 +404,8 @@ void open_stream(SbPlayerPrivate* p) {
                  p->base_us / 1e6, p->has_video, p->has_audio, (long long)offset_ms);
     if (p->opened) p->stale_ends++;  // the shell replaces the one before
     p->opened = true;
-    stream_call(MATTE_STREAM_OPEN, vfd, afd, offset_ms);
+    p->stream = ++g_streams;
+    stream_call(MATTE_STREAM_OPEN, vfd, afd, offset_ms, p->stream);
     if (p->has_video && g_matte_bounds)
         g_matte_bounds(g_matte_stream_ud,p->x,p->y,p->render_width,p->render_height);
     if (p->rate > 0) stream_call(MATTE_STREAM_PLAY);
@@ -514,6 +519,29 @@ void matte_cobalt_stream_event(int kind, int64_t position_ms, bool paused, bool 
     if (finished && p->player_status_cb) {
         p->player_status_cb(p, p->context, kSbPlayerStateEndOfStream, p->ticket);
     }
+}
+
+void matte_cobalt_stream_refused(uint32_t stream, const char* error) {
+    std::lock_guard<std::mutex> g(g_current_mu);
+    SbPlayerPrivate* p = g_current;
+    // Opened and given up since: don't wait for its Ended.
+    if (!p || stream < p->first_stream) {
+        if (g_retired_ends > 0) --g_retired_ends;
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lk(p->mu);
+    if (stream != p->stream) {
+        if (p->stale_ends > 0) --p->stale_ends;
+        return;
+    }
+    if (!p->opened) return;
+    p->opened = false;
+    // The stream it was to replace may still be there: end it, which gives
+    // the Ended we count on.
+    if (p->stale_ends > 0) stream_call(MATTE_STREAM_CLOSE);
+    if (!p->vw && !p->aw) return;  // a seek is on its way to another
+    std::fprintf(stderr, "[punch-out] Matte refused the stream: %s\n", error ? error : "?");
+    if (p->error_cb) p->error_cb(p, p->context, kSbPlayerErrorDecode, error ? error : "");
 }
 
 SbMediaSupportType SbMediaCanPlayMimeAndKeySystem(const char* mime, const char* key_system) {
@@ -673,6 +701,7 @@ SbPlayer SbPlayerCreate(SbWindow, const SbPlayerCreationParam* param,
             g_current->replaced = true;
         }
         g_current = p;
+        p->first_stream = g_streams + 1;
     }
     std::lock_guard<std::recursive_mutex> lk(p->mu);
     if (p->player_status_cb) {

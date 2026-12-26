@@ -30,7 +30,8 @@ typedef void (*CobaltDmabufCallback)(
 
 // Prototype (poc/punch-out): the player hands its stream to Matte's player.
 // op: MATTE_STREAM_*; for OPEN, the pipes' read ends (-1: none), which the
-// callee owns from then on, and the sound's offset from the picture.
+// callee owns from then on, the sound's offset from the picture, and the
+// stream's number.
 #define MATTE_STREAM_OPEN 0
 #define MATTE_STREAM_PLAY 1
 #define MATTE_STREAM_PAUSE 2
@@ -40,7 +41,8 @@ typedef void (*CobaltStreamCallback)(
     int op,
     int video_fd,
     int audio_fd,
-    int64_t audio_offset_ms
+    int64_t audio_offset_ms,
+    uint32_t stream
 );
 
 #define MATTE_STREAM_EVENT_PROGRESS 0
@@ -48,6 +50,8 @@ typedef void (*CobaltStreamCallback)(
 // What Matte's player says about the stream (any thread).
 void matte_cobalt_stream_event(int kind, int64_t position_ms, bool paused, bool finished, int64_t dropped,
                                const char* error);
+// Matte refused to open `stream`: no event will come for it (any thread).
+void matte_cobalt_stream_refused(uint32_t stream, const char* error);
 
 typedef struct CobaltConfig {
     const char* lib_path;
