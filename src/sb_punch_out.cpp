@@ -48,6 +48,7 @@ extern bool g_matte_pi3;
 extern CobaltStreamCallback g_matte_stream_cb;
 extern void* g_matte_stream_ud;
 extern void (*g_matte_bounds)(void*, int, int, int, int);
+extern void (*g_matte_speed)();
 
 namespace {
 
@@ -908,8 +909,14 @@ bool SbPlayerSetPlaybackRate(SbPlayer player, double rate) {
     if (!SbPlayerIsValid(player)) return false;
     std::lock_guard<std::recursive_mutex> lk(player->mu);
     std::fprintf(stderr, "[punch-out] rate %.2f\n", rate);
-    // Matte's player plays at 1 or not at all.
-    if (rate != 0.0 && rate != 1.0) return false;
+    if (!(rate >= 0.0)) return false;
+    // Matte's player plays at 1 or not at all. Another speed plays at 1, the
+    // closest: Evergreen holds the video (rate 0) before it sets a new speed,
+    // and refused, would leave it there. SbPlayerGetInfo says 1.
+    if (rate != 0.0 && rate != 1.0) {
+        rate = 1.0;
+        if (g_matte_speed) g_matte_speed();
+    }
     bool was = player->rate > 0;
     int64_t at = media_time(player);
     // The clock holds still from here until the player says otherwise.

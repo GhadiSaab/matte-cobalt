@@ -44,6 +44,7 @@ extern "C" ssize_t getrandom(void* out, size_t size, unsigned) noexcept {
 
 extern CobaltStreamCallback g_matte_stream_cb;
 extern void (*g_matte_bounds)(void*, int, int, int, int);
+extern void (*g_matte_speed)();
 static int bytes_freed, errors, destroyed, opens, video = -1;
 static int bounds_width;
 static int term_pipe[2];
@@ -374,6 +375,26 @@ int main(int argc, char**) {
         SbPlayerGetInfo(player, &info);
         assert(info.frame_width == 320 && info.frame_height == 180);
     }
+    // Matte plays at 1 or not at all: another speed plays at 1, and says so.
+    static int asked, plays;
+    g_matte_speed = [] { ++asked; };
+    const auto stream = g_matte_stream_cb;
+    g_matte_stream_cb = [](void*, int op, int, int, int64_t, uint32_t) {
+        plays += op == MATTE_STREAM_PLAY ? 1 : -1;
+    };
+    // As Evergreen changes the speed: it holds the video first.
+    for (double rate : {1.25, 0.5, 2.0, 1.0}) {
+        assert(SbPlayerSetPlaybackRate(player, 0));
+        const int before = plays;
+        assert(SbPlayerSetPlaybackRate(player, rate) && plays == before + 1);
+        SbPlayerGetInfo(player, &info);
+        assert(!info.is_paused && info.playback_rate == 1.0);
+    }
+    assert(asked == 3 && !SbPlayerSetPlaybackRate(player, -1));
+    SbPlayerGetInfo(player, &info);
+    assert(info.playback_rate == 1.0);
+    g_matte_stream_cb = stream;
+
     // Keep the pipe unread. The old writer must exit during a paused seek.
     SbPlayerSetPlaybackRate(player, 0);
     SbPlayerSeek(player, 3000000, 2);

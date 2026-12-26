@@ -72,6 +72,7 @@ typedef struct CobaltConfig {
     CobaltStreamCallback on_stream;  // NULL: the player decodes to textures
     void (*on_bounds)(void*, int, int, int, int);
     void (*on_offline)(void);  // the page can't be loaded (any thread)
+    void (*on_speed)(void);    // the page asked for another speed (any thread)
     void* user_data;
 } CobaltConfig;
 
