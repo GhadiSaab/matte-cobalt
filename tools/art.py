@@ -9,9 +9,9 @@ a rounded rectangle (YouTube's mark).
 
     tools/art.py        # needs rsvg-convert or resvg
 
-Writes assets/banner.svg/png (1280x720: the tile on Home and in the Store,
-packed into the OCI artifact by tools/oci.sh) and assets/icon.svg/png
-(512x512).
+Writes assets/banner.svg/png (1280x720: the tile on Home and in the Store)
+and assets/icon.svg/png (512x512: Settings and notifications), both packed
+into the OCI artifact by tools/oci.sh and tools/multi.sh.
 """
 import sys
 

@@ -92,7 +92,7 @@ PYTHON
     rm -rf "dist/multi/oci-$arch"
     appctl pack "dist/multi/$arch.json" "dist/multi/$arch" "dist/multi/oci-$arch" \
         --tag "$ver" --key dist/keys/key.pem --reference ghcr.io/ghadisaab/matte-cobalt \
-        --tag-signature --banner assets/banner.png
+        --tag-signature --icon assets/icon.png --banner assets/banner.png
 done
 python3 tools/multi.py "$ver"
 tar -C dist/multi -cf dist/multi/cobalt-oci.tar oci

@@ -211,7 +211,7 @@ with tempfile.TemporaryDirectory() as root:
         while not {'ui', 'lifecycle'}.issubset(streams):
             assert time.monotonic() < until and proc.poll() is None
             time.sleep(.01)
-        event('lifecycle', 'open', uri=f'http://127.0.0.1:{server.server_port}/')
+        event('lifecycle', 'open', intent=dict(kind='uri', uri=f'http://127.0.0.1:{server.server_port}/'))
         time.sleep(.05)
         event('ui', 'resize', width=3840, height=2160)
         if no_gpu:

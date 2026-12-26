@@ -110,10 +110,11 @@ the Bootlin glibc sysroots Matte's images use, signs with the
 `MATTE_APP_KEY` secret and publishes the index to ghcr as `latest`. To
 release by hand, bump `manifest.json` and push the tag.
 
-The OCI artifact carries `assets/banner.png`, Cobalt's tile on Matte's Home
-and in the Store: a play button on Cobalt's red, drawn like Matte's own
-apps. `tools/art.py` regenerates it and `assets/icon.png` from the colour in
-`manifest.json`; it needs `rsvg-convert` or `resvg`.
+The OCI artifact carries `assets/icon.png` (shown in Settings and beside
+notifications) and `assets/banner.png`, Cobalt's tile on Matte's Home and
+in the Store: a play button on Cobalt's red, drawn like Matte's own apps.
+`tools/art.py` regenerates both from the colour in `manifest.json`; it
+needs `rsvg-convert` or `resvg`.
 
 For diagnostics, `MATTE_COBALT_CPU_UI=1` at build time bundles software
 Mesa and uses a CPU surface. `MATTE_COBALT_PLAYER=texture` selects the older
