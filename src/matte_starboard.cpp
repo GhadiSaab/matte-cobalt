@@ -34,6 +34,7 @@
 #include <queue>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <EGL/egl.h>
@@ -69,12 +70,14 @@
 #include "starboard/window.h"
 
 // Internal state managed by matte_cobalt_start / matte_cobalt_stop
-static std::string g_content_dir;
-static std::string g_font_dir;
-static std::string g_font_cfg_dir;
-static std::string g_cache_dir;
-static std::string g_storage_dir;
-static std::string g_render_node;
+// Evergreen's threads and the player's writers run until the process is gone,
+// past the destructors that run at exit: what they use is never destroyed.
+static std::string& g_content_dir = *new std::string;
+static std::string& g_font_dir = *new std::string;
+static std::string& g_font_cfg_dir = *new std::string;
+static std::string& g_cache_dir = *new std::string;
+static std::string& g_storage_dir = *new std::string;
+static std::string& g_render_node = *new std::string;
 static uint32_t g_win_width = 1920;
 static uint32_t g_win_height = 1080;
 static std::atomic<bool> g_stop_requested{false};
@@ -190,11 +193,11 @@ struct ScheduledEvent {
     void* ctx;
 };
 
-static std::mutex g_ev_mu;
+static std::mutex& g_ev_mu = *new std::mutex;
 static void (*g_wake)() = nullptr;
 bool g_matte_pi3 = false;
 static std::atomic<float> g_video_ratio{1.0f};
-static std::deque<ScheduledEvent> g_scheduled;
+static std::deque<ScheduledEvent>& g_scheduled = *new std::deque<ScheduledEvent>;
 static std::atomic<SbEventId> g_next_ev_id{1};
 
 static int64_t now_mono_us() {
@@ -289,9 +292,11 @@ static GbmApi g_gbm;
 static int g_drm_fd = -1;
 static void* g_gbm_dev = nullptr;
 static void* g_gbm_surf = nullptr;
-static std::mutex g_gbm_mu;
+static std::mutex& g_gbm_mu = *new std::mutex;
 static GbmSlot g_gbm_slots[3];
-static std::unordered_map<EGLSurface, void*> g_windows;
+static auto& g_windows = *new std::unordered_map<EGLSurface, void*>;
+// Native windows whose EGL surface is gone, with a buffer still on screen.
+static auto& g_retired = *new std::unordered_set<void*>;
 
 // An old surface may still have a buffer on screen after a Freeze. Keep
 // its native window until the shell returns the last outstanding slot.
@@ -303,7 +308,12 @@ static void retire_surface(void* owner) {
         close(slot.dmabuf_fd);
         slot = {};
     }
-    if (!busy) g_gbm.surface_destroy(owner);
+    if (busy) {
+        g_retired.insert(owner);
+        return;
+    }
+    g_retired.erase(owner);
+    g_gbm.surface_destroy(owner);
 }
 
 static SbEglBoolean MatteDestroySurface(SbEglDisplay dpy, SbEglSurface surface) {
@@ -318,8 +328,8 @@ static SbEglBoolean MatteDestroySurface(SbEglDisplay dpy, SbEglSurface surface) 
     return EGL_TRUE;
 }
 static bool g_use_gbm = false;
-static std::mutex g_vsync_mu;
-static std::condition_variable g_vsync_cv;
+static std::mutex& g_vsync_mu = *new std::mutex;
+static std::condition_variable& g_vsync_cv = *new std::condition_variable;
 static uint64_t g_vsync_seq = 0;
 static std::atomic<int64_t> g_interactive_until{0};
 
@@ -1394,7 +1404,8 @@ void matte_cobalt_release_buffer(int buffer_index) {
     if (!slot.locked) return;
     slot.locked = false;
     g_gbm.surface_release_buffer(slot.owner, slot.bo);
-    if (slot.owner != g_gbm_surf) retire_surface(slot.owner);
+    // Not just any window but the newest: another may still have its surface.
+    if (g_retired.count(slot.owner)) retire_surface(slot.owner);
 }
 
 void matte_cobalt_on_vsync(void) {

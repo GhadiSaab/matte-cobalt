@@ -311,7 +311,8 @@ struct SbPlayerPrivate {
 
 namespace {
 
-std::mutex g_current_mu;
+// Never destroyed: writers may take it while the process exits.
+std::mutex& g_current_mu = *new std::mutex;
 SbPlayerPrivate* g_current = nullptr;
 // A close can be acknowledged after the next player has been created.
 int g_retired_ends = 0;

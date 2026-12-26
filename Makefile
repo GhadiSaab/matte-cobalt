@@ -10,7 +10,7 @@ matte-cobalt-smoke: src/main.cpp src/matte_starboard.cpp src/sb_punch_out.cpp st
 	$(CXX) $(CXXFLAGS) $^ -o $@ $(LDFLAGS)
 
 clean:
-	rm -f matte-cobalt-smoke target/player-test target/test-engine.so
+	rm -f matte-cobalt-smoke target/player-test target/test-engine.so target/surfaces-test target/gbm/libgbm.so.1
 
 .PHONY: test
 test:
@@ -19,3 +19,7 @@ test:
 	$(CXX) $(CXXFLAGS) -Isrc tests/player.cpp src/matte_starboard.cpp src/sb_punch_out.cpp starboard-ref/starboard/shared/gles/system_gles3.cc -o target/player-test $(LDFLAGS)
 	timeout 10 target/player-test
 	timeout 10 target/player-test rpi3
+	mkdir -p target/gbm
+	$(CXX) $(CXXFLAGS) -shared tests/gbm.cpp -o target/gbm/libgbm.so.1
+	$(CXX) $(CXXFLAGS) -Isrc tests/surfaces.cpp src/matte_starboard.cpp src/sb_punch_out.cpp starboard-ref/starboard/shared/gles/system_gles3.cc -o target/surfaces-test $(LDFLAGS)
+	LD_LIBRARY_PATH=target/gbm timeout 10 target/surfaces-test
