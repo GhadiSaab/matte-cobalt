@@ -73,7 +73,8 @@ Matte selects its available decoding path and displays the picture underneath
 the transparent UI. Use the matching Matte checkout with OpenStream,
 StreamBounds and progress events for positioned video and frame-drop counts.
 Older OpenStream shells can only show full-screen video. The player supports
-one stream, pause and normal speed. Seeking replaces the stream. Protected
+one stream, pause and normal speed: at any other speed the video plays on at
+1x, and a notification says so. Seeking replaces the stream. Protected
 playback is unsupported.
 
 The release host accepts launch links for https://www.youtube.com/tv.

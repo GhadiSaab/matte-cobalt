@@ -82,6 +82,7 @@ struct CobaltConfig {
     on_stream: Option<CobaltStreamCallback>,
     on_bounds: extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int),
     on_offline: extern "C" fn(),
+    on_speed: extern "C" fn(),
     user_data: *mut c_void,
 }
 
@@ -582,6 +583,15 @@ extern "C" fn on_offline() {
     wake();
 }
 
+const NORMAL_SPEED: &str = "Cobalt plays videos at normal speed only.";
+
+/// The page asked for another speed, and the viewer isn't told yet.
+static OTHER_SPEED: atomic::AtomicBool = atomic::AtomicBool::new(false);
+extern "C" fn on_speed() {
+    OTHER_SPEED.store(true, atomic::Ordering::Release);
+    wake();
+}
+
 fn launch_error(app: &App, message: &str, detail: impl std::fmt::Debug) {
     eprintln!("[matte-cobalt] {message} {detail:?}");
     if let Err(err) = app.notify(message, matte_sdk::Tone::Warning, true) {
@@ -726,6 +736,7 @@ fn main() {
         on_stream: Some(on_cobalt_stream),
         on_bounds,
         on_offline,
+        on_speed,
         user_data: cb_ptr as *mut c_void,
     };
 
@@ -742,6 +753,7 @@ fn main() {
 
     let (mut free, mut frame_due) = (true, true);
     let mut told_offline: Option<Instant> = None;
+    let mut told_speed = false;
 
     'run: loop {
         if TERM.load(Ordering::Acquire) {
@@ -758,6 +770,14 @@ fn main() {
         let cmds = std::mem::take(&mut frame_buf.lock().unwrap().stream);
         for cmd in cmds {
             run_stream(&app, cmd);
+        }
+
+        // YouTube's menu shows the speed asked for: say once that it isn't so.
+        if !told_speed && OTHER_SPEED.swap(false, atomic::Ordering::Acquire) {
+            told_speed = true;
+            if let Err(e) = app.notify(NORMAL_SPEED, matte_sdk::Tone::Info, false) {
+                eprintln!("[matte-cobalt] notification failed: {e:?}");
+            }
         }
 
         // Each new try may fail too: a reminder now and then is enough.

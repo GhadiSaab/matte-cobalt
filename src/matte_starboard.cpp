@@ -93,6 +93,7 @@ static void* g_on_frame_ud = nullptr;
 CobaltStreamCallback g_matte_stream_cb = nullptr;
 void* g_matte_stream_ud = nullptr;
 void (*g_matte_bounds)(void*, int, int, int, int) = nullptr;
+void (*g_matte_speed)() = nullptr;
 static void* g_cobalt_dl = nullptr;
 static void (*g_cobalt_event_handle)(const SbEvent*) = nullptr;
 static SbWindow g_active_window = kSbWindowInvalid;
@@ -1468,6 +1469,7 @@ bool matte_cobalt_start(const CobaltConfig* cfg) {
     g_matte_stream_cb = cfg->on_stream;
     g_matte_stream_ud = cfg->user_data;
     g_matte_bounds = cfg->on_bounds;
+    g_matte_speed = cfg->on_speed;
     g_stop_requested.store(false);
     g_page_failed.store(false, std::memory_order_release);
 
