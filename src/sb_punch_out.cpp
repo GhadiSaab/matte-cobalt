@@ -382,9 +382,28 @@ void drop_stream(SbPlayerPrivate* p) {
     p->local_pos = 0;
 }
 
+// A video can only start at a keyframe, up to seconds before the place asked
+// for. The pictures from there to that place must be decoded, but not watched:
+// they get this time together, and Matte's player skips those that are late.
+// (Not times before 0: the player takes the earliest as the start.)
+constexpr int64_t kLeadUs = 100000;
+
+// The media time where the stream starts.
+int64_t stream_base(SbPlayerPrivate* p) {
+    if (!p->has_video) return p->a0;
+    return std::max(p->v0, p->seek_to - kLeadUs);
+}
+
+// The time of a picture in the stream. In order, whatever is squeezed.
+int64_t stream_time(SbPlayerPrivate* p, int64_t pts) {
+    const int64_t base = stream_base(p);
+    if (base == p->v0 || pts >= p->seek_to) return pts - base;
+    return (pts - p->v0) * kLeadUs / (p->seek_to - p->v0);
+}
+
 // Both streams have begun (or the only one has): open Matte's side.
 void open_stream(SbPlayerPrivate* p) {
-    p->base_us = p->has_video ? p->v0 : p->a0;
+    p->base_us = stream_base(p);
     int vfd = -1, afd = -1;
     if (p->has_video) {
         p->vw = start_writer(p, kSbMediaTypeVideo, &vfd, kVideoLow);
@@ -401,7 +420,7 @@ void open_stream(SbPlayerPrivate* p) {
         if (p->error_cb) p->error_cb(p,p->context,kSbPlayerErrorDecode,"Could not create stream pipes");
         return;
     }
-    int64_t offset_ms = p->has_video && p->has_audio ? (p->a0 - p->v0) / 1000 : 0;
+    int64_t offset_ms = p->has_video && p->has_audio ? (p->a0 - p->base_us) / 1000 : 0;
     std::fprintf(stderr, "[punch-out] open stream at %.3fs (video %d, sound %d, offset %lld ms)\n",
                  p->base_us / 1e6, p->has_video, p->has_audio, (long long)offset_ms);
     if (p->opened) p->stale_ends++;  // the shell replaces the one before
@@ -790,9 +809,7 @@ void SbPlayerWriteSamples(SbPlayer player, SbMediaType type, const SbPlayerSampl
                     p->have_v0 = true;
                     p->v0 = s.timestamp;
                 }
-                // Times from the stream's start (its first picture).
-                int64_t base = p->opened && p->vw ? p->base_us : p->v0;
-                item = ivf_frame(s.timestamp - base, data, s.buffer_size);
+                item = ivf_frame(stream_time(p, s.timestamp), data, s.buffer_size);
                 p->vsamples++;
                 p->frames++;
                 // Compressed input can be seconds ahead of presentation.

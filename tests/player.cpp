@@ -113,6 +113,71 @@ static void refused_streams(SbPlayerCreationParam param) {
     g_matte_stream_cb = before;
 }
 
+// After a seek the stream starts at the place asked for, not at the keyframe
+// before it: the pictures between the two take a tenth of a second.
+static void starts_at_the_seek(SbPlayerCreationParam param) {
+    static int fd;
+    static int64_t offset;
+    const auto before = g_matte_stream_cb;
+    g_matte_stream_cb = [](void*, int op, int v, int a, int64_t offset_ms, uint32_t) {
+        if (op != MATTE_STREAM_OPEN) return;
+        fd = v;
+        if (a >= 0) close(a);
+        offset = offset_ms;
+    };
+    param.audio_stream_info.codec = kSbMediaAudioCodecAac;
+    param.audio_stream_info.samples_per_second = 48000;
+    param.audio_stream_info.number_of_channels = 2;
+    // From keyframe to sound; and one with nothing before the place.
+    struct { int64_t seek, key, sound, offset; std::vector<int64_t> times; } cases[] = {
+        {10000000, 4000000, 10010000, 110, {0, 50000, 100000, 140000}},
+        {10000000, 10000000, 10010000, 10, {0, 3000000, 6000000, 6040000}},
+        {0, 0, 0, 0, {0, 3000000, 6000000, 6040000}},
+    };
+    for (auto& c : cases) {
+        auto player = SbPlayerCreate(kSbWindowInvalid, &param, nullptr, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr);
+        assert(SbPlayerIsValid(player));
+        SbPlayerSeek(player, c.seek, 1);
+        char sample[100]{};
+        SbPlayerSampleInfo s{};
+        s.buffer = sample;
+        s.buffer_size = sizeof sample;
+        s.timestamp = c.key;
+        SbPlayerWriteSamples(player, kSbMediaTypeVideo, &s, 1);
+        s.timestamp = c.sound;
+        SbPlayerWriteSamples(player, kSbMediaTypeAudio, &s, 1);  // it opens
+        for (int64_t after : {3000000, 6000000, 6040000}) {
+            s.timestamp = c.key + after;
+            SbPlayerWriteSamples(player, kSbMediaTypeVideo, &s, 1);
+        }
+        assert(offset == c.offset);
+        char frame[32];
+        assert(read(fd, frame, 32) == 32);  // the file's header
+        for (int64_t time : c.times) {
+            char data[12 + sizeof sample];
+            size_t got = 0;
+            while (got < sizeof data) {
+                ssize_t n = read(fd, data + got, sizeof data - got);
+                assert(n > 0);
+                got += n;
+            }
+            int64_t at;
+            std::memcpy(&at, data + 4, sizeof at);
+            assert(at == time);
+        }
+        close(fd);
+        // Matte counts from the stream's start.
+        matte_cobalt_stream_event(MATTE_STREAM_EVENT_PROGRESS, 2000, true, false, 0, nullptr);
+        SbPlayerInfo info{};
+        SbPlayerGetInfo(player, &info);
+        assert(info.current_media_timestamp == c.sound - c.offset * 1000 + 2000000);
+        SbPlayerDestroy(player);
+        matte_cobalt_stream_event(MATTE_STREAM_EVENT_ENDED, 0, false, false, -1, nullptr);
+    }
+    g_matte_stream_cb = before;
+}
+
 int main(int argc, char**) {
     char dir[] = "/tmp/cobalt-test-XXXXXX";
     assert(mkdtemp(dir));
@@ -334,6 +399,7 @@ int main(int argc, char**) {
     param.video_stream_info.frame_height = 720;
     param.audio_stream_info.codec = kSbMediaAudioCodecNone;
     refused_streams(param);
+    starts_at_the_seek(param);
     auto player = SbPlayerCreate(kSbWindowInvalid, &param,
         [](SbPlayer, void*, const void*) { ++bytes_freed; }, nullptr,
         [](SbPlayer, void*, SbPlayerState s, int) { if (s == kSbPlayerStateDestroyed) ++destroyed; },
