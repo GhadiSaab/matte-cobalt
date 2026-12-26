@@ -58,7 +58,9 @@ Notifications. The development build's CPU renderer is separate.
 ### If Cobalt can't connect
 
 Without a network at launch, Cobalt shows a warning and tries again by itself
-once Matte has an address. OK tries at once and Back returns to Home.
+once Matte has an address. OK tries at once and Back returns to Home. Back
+also returns to Home from a page that is still loading, for instance when the
+server never answers.
 
 ## Playback
 
@@ -137,6 +139,8 @@ for profile in 720p 1080p native; do
     COBALT_UI=$profile python3 tools/smoke.py target/debug/matte-cobalt
 done
 python3 tools/smoke.py target/debug/matte-cobalt --offline
+python3 tools/smoke.py target/debug/matte-cobalt --dead=hang
+python3 tools/smoke.py target/debug/matte-cobalt --dead=close
 ```
 
 With `--term` it stops Cobalt with SIGTERM, as appd does, in place of Matte's

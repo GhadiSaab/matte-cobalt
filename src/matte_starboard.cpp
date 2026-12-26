@@ -546,7 +546,20 @@ static SbEglSurface MatteEglCreateWindowSurface(
     return g_main_surface;
 }
 
+// A server sent something since the start or the last failure. One that takes
+// the connection may never do so.
+static std::atomic<bool> g_server_answered{false};
+// And a page drew after that: until then nothing listens to the remote. (What
+// Evergreen draws before it is only the splash screen it kept from YouTube.)
+static std::atomic<bool> g_page_drew{false};
+static void no_page() {
+    g_server_answered.store(false, std::memory_order_release);
+    g_page_drew.store(false, std::memory_order_release);
+}
+
 static SbEglBoolean MatteEglSwapBuffers(SbEglDisplay dpy, SbEglSurface surface) {
+    if (surface == g_main_surface && g_server_answered.load(std::memory_order_acquire))
+        g_page_drew.store(true, std::memory_order_release);
     if (g_use_gbm && surface == g_main_surface && g_gbm_surf && g_on_dmabuf) {
         static int swap_logged = 0;
         SbEglBoolean ok = eglSwapBuffers(dpy, surface);
@@ -747,9 +760,6 @@ struct ConnectionError {
 static std::mutex& g_error_mu = *new std::mutex();
 static std::optional<ConnectionError>& g_error = *new std::optional<ConnectionError>();
 static std::atomic<bool> g_shown{true};
-// The page failed, and Evergreen has reached no server since: whatever it waits
-// for before trying again, there is no page to take the keys.
-static std::atomic<bool> g_page_failed{false};
 constexpr int64_t kRetryUs = 2000000;
 
 // Whether Evergreen waited for it.
@@ -961,7 +971,7 @@ bool SbSystemSymbolize(const void* /*address*/, char* /*out_buffer*/, int /*buff
 const void* SbSystemGetExtension(const char* /*name*/) { return nullptr; }
 bool SbSystemRaisePlatformError(SbSystemPlatformErrorType type, SbSystemPlatformErrorCallback callback, void* user_data) {
     if (type != kSbSystemPlatformErrorTypeConnectionError) return false;
-    g_page_failed.store(true, std::memory_order_release);
+    no_page();
     if (callback) {
         std::lock_guard<std::mutex> lk(g_error_mu);
         if (g_error) return false;  // one at a time
@@ -1100,6 +1110,7 @@ struct SbSocketPrivate {
     SbSocketAddressType addr_type;
     SbSocketProtocol protocol;
     SbSocketError last_error;
+    bool to_server = false;  // we connected it, not a phone on the network
 };
 
 static SbSocketError map_errno(int e) {
@@ -1175,6 +1186,7 @@ SbSocketError SbSocketConnect(SbSocket s, const SbSocketAddress* address) {
     struct sockaddr_storage ss;
     socklen_t len = 0;
     if (!sb_to_sockaddr(address, &ss, &len)) return kSbSocketErrorFailed;
+    s->to_server = true;
     int r = connect(s->fd, reinterpret_cast<struct sockaddr*>(&ss), len);
     s->last_error = (r == 0) ? kSbSocketOk : map_errno(errno);
     return s->last_error;
@@ -1205,9 +1217,7 @@ bool SbSocketIsConnected(SbSocket s) {
     if (!SbSocketIsValid(s)) return false;
     struct sockaddr_storage ss;
     socklen_t len = sizeof(ss);
-    if (getpeername(s->fd, reinterpret_cast<struct sockaddr*>(&ss), &len) != 0) return false;
-    if (s->protocol == kSbSocketProtocolTcp) g_page_failed.store(false, std::memory_order_release);
-    return true;
+    return getpeername(s->fd, reinterpret_cast<struct sockaddr*>(&ss), &len) == 0;
 }
 bool SbSocketIsConnectedAndIdle(SbSocket s) {
     if (!SbSocketIsConnected(s)) return false;
@@ -1250,6 +1260,7 @@ int SbSocketReceiveFrom(SbSocket s, char* out_data, int data_size, SbSocketAddre
                          out_source ? &len : nullptr);
     if (r < 0) { s->last_error = map_errno(errno); return -1; }
     s->last_error = kSbSocketOk;
+    if (r > 0 && s->to_server) g_server_answered.store(true, std::memory_order_release);
     if (out_source && len > 0) sockaddr_to_sb(reinterpret_cast<struct sockaddr*>(&ss), out_source);
     return (int)r;
 }
@@ -1469,7 +1480,7 @@ bool matte_cobalt_start(const CobaltConfig* cfg) {
     g_matte_stream_ud = cfg->user_data;
     g_matte_bounds = cfg->on_bounds;
     g_stop_requested.store(false);
-    g_page_failed.store(false, std::memory_order_release);
+    no_page();
 
     if (!g_render_node.empty()) {
         if (!init_gbm()) return false;
@@ -1599,11 +1610,12 @@ void matte_cobalt_video_ratio(float ratio) {
 
 void matte_cobalt_send_key(int sb_key) {
     // Without a page nothing in Evergreen listens: OK tries again, Back leaves
-    // (also while Evergreen waits between two tries, with no error to answer).
+    // (also while Evergreen waits for a server, or between two tries, with no
+    // error to answer).
     if (sb_key == kSbKeyReturn && answer_error(kSbSystemPlatformErrorResponsePositive)) return;
     if (sb_key == kSbKeyEscape) {
         bool had_error = answer_error(kSbSystemPlatformErrorResponseNegative);
-        if (had_error || g_page_failed.load(std::memory_order_acquire)) {
+        if (had_error || !g_page_drew.load(std::memory_order_acquire)) {
             SbSystemRequestStop(0);
             return;
         }

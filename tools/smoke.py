@@ -29,6 +29,8 @@ tracks = {}
 positions = []
 software = '--software' in sys.argv
 offline = '--offline' in sys.argv  # the real page, which --network none keeps away
+# A server that takes the connection, then never answers or hangs up at once.
+dead = next((a[7:] for a in sys.argv if a in ('--dead=hang', '--dead=close')), None)
 pi3 = os.environ.get('MATTE_BOARD') == 'rpi3'
 profile = os.environ.get('COBALT_UI', 'auto')
 if profile == 'auto':
@@ -210,6 +212,14 @@ def listen(name, sock):
         threading.Thread(target=serve, args=(name, conn), daemon=True).start()
 
 
+def take(server, taken):
+    while True:
+        conn, _ = server.accept()
+        if dead == 'close':
+            conn.close()
+        taken.append(conn)
+
+
 def sample(pid):
     # Process CPU and resident memory over the animation only. These exclude
     # shell compositing, video decode, network traffic and actual scanout.
@@ -232,8 +242,15 @@ with tempfile.TemporaryDirectory() as root:
         listener.bind(root + '/' + name + '.sock')
         listener.listen()
         threading.Thread(target=listen, args=(name, listener), daemon=True).start()
-    server = http.server.HTTPServer(('127.0.0.1', 0), Page)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    taken = []
+    if dead:
+        lonely = socket.create_server(('127.0.0.1', 0))
+        port = lonely.getsockname()[1]
+        threading.Thread(target=take, args=(lonely, taken), daemon=True).start()
+    else:
+        server = http.server.HTTPServer(('127.0.0.1', 0), Page)
+        port = server.server_port
+        threading.Thread(target=server.serve_forever, daemon=True).start()
     proc = subprocess.Popen([sys.argv[1]])
     try:
         until = time.monotonic() + 4
@@ -241,7 +258,7 @@ with tempfile.TemporaryDirectory() as root:
             assert time.monotonic() < until and proc.poll() is None
             time.sleep(.01)
         event('lifecycle', 'open', intent=dict(kind='uri',
-            uri='https://www.youtube.com/tv' if offline else f'http://127.0.0.1:{server.server_port}/'))
+            uri='https://www.youtube.com/tv' if offline else f'http://127.0.0.1:{port}/'))
         time.sleep(.05)
         if term and no_gpu:
             proc.terminate()
@@ -271,6 +288,25 @@ with tempfile.TemporaryDirectory() as root:
             event('ui', 'action', action='back')
             assert proc.wait(timeout=5) == 0 and quit_requested.is_set()
             print('Offline: warning sent, Back leaves')
+            sys.exit(0)
+        if dead:
+            until = time.monotonic() + 15
+            while not taken:
+                assert time.monotonic() < until and proc.poll() is None, 'no connection'
+                time.sleep(.05)
+            time.sleep(1)
+            tries = len(taken)
+            if dead == 'close':
+                # At once a new try, which is taken too: no error to answer.
+                event('ui', 'action', action='ok')
+                until = time.monotonic() + 10
+                while len(taken) == tries:
+                    assert time.monotonic() < until and proc.poll() is None, 'no new try'
+                    time.sleep(.01)
+            assert proc.poll() is None and not commits
+            event('ui', 'action', action='back')
+            assert proc.wait(timeout=5) == 0 and quit_requested.is_set()
+            print(f'Dead page ({dead}): Back leaves')
             sys.exit(0)
         assert ready.wait(20), 'no successful commit'
         before = 0
