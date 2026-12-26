@@ -3,6 +3,7 @@
 #include "starboard/player.h"
 #include "starboard/storage.h"
 #include <cstdlib>
+#include <dlfcn.h>
 #include <sys/resource.h>
 #include <signal.h>
 #include <cassert>
@@ -26,7 +27,12 @@ int main(int argc, char**) {
     config.storage_dir = config.cache_dir = dir;
     config.url = "about:blank";
     assert(matte_cobalt_start(&config));
+    auto engine = dlopen(config.lib_path, RTLD_NOW | RTLD_NOLOAD);
+    assert(engine);
+    auto& events = *static_cast<unsigned*>(dlsym(engine, "engine_events"));
     matte_cobalt_visibility(false, false);
+    // Covered: Start, Blur, Conceal. The last releases the player.
+    assert(events == 3);
     matte_cobalt_visibility(false, true);
     matte_cobalt_visibility(false, true);
     matte_cobalt_visibility(false, false);
@@ -174,5 +180,36 @@ int main(int argc, char**) {
     SbPlayerDestroy(player);
     close(video);
     assert(destroyed == 1);
+
+    // Matte stops a covered app's stream as "finished". Only a stream that
+    // played to its last sample has ended.
+    static int ends;
+    for (int covered = 0; covered < 3; ++covered) {
+        ends = 0;
+        player = SbPlayerCreate(kSbWindowInvalid, &param, nullptr, nullptr,
+            [](SbPlayer, void*, SbPlayerState state, int) {
+                if (state == kSbPlayerStateEndOfStream) ++ends;
+            }, nullptr, nullptr, nullptr);
+        assert(SbPlayerIsValid(player));
+        // The end of the previous player's stream comes late.
+        matte_cobalt_stream_event(MATTE_STREAM_EVENT_ENDED, 0, false, true, -1, nullptr);
+        SbPlayerSeek(player, 0, 1);
+        s = {};
+        s.buffer = data.data();
+        s.buffer_size = 100;
+        SbPlayerWriteSamples(player, kSbMediaTypeVideo, &s, 1);
+        s.timestamp = 10000000;
+        SbPlayerWriteSamples(player, kSbMediaTypeVideo, &s, 1);
+        if (covered) SbPlayerWriteEndOfStream(player, kSbMediaTypeVideo);
+        // 0: more to come; 1: all sent, not yet shown; 2: the real end.
+        const int64_t at = covered == 2 ? 9900 : 3000;
+        matte_cobalt_stream_event(MATTE_STREAM_EVENT_PROGRESS, at, true, false, 0, nullptr);
+        matte_cobalt_stream_event(MATTE_STREAM_EVENT_ENDED, at, false, true, -1, nullptr);
+        assert(ends == (covered == 2));
+        SbPlayerGetInfo(player, &info);
+        assert(info.current_media_timestamp == at * 1000);
+        SbPlayerDestroy(player);
+        close(video);
+    }
     matte_cobalt_stop();
 }

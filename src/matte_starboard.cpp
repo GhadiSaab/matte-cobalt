@@ -1331,9 +1331,55 @@ bool matte_cobalt_start(const CobaltConfig* cfg) {
     return true;
 }
 
+extern "C" int matte_cobalt_player_state();
+
+static bool g_resume_on_reveal = false;
+static int g_resume_tries = 0;
+static SbEventId g_resume_event = kSbEventIdInvalid;
+
+static void cancel_resume_on_reveal() {
+    g_resume_on_reveal = false;
+    g_resume_tries = 0;
+    if (g_resume_event != kSbEventIdInvalid) {
+        SbEventCancel(g_resume_event);
+        g_resume_event = kSbEventIdInvalid;
+    }
+}
+
+// YouTube pauses on Conceal and leaves its recreated player paused with no
+// video frames on Reveal (a black screen until a key is pressed). If a video
+// was playing before being covered, send Play once the player is back.
+static void resume_after_reveal(void*) {
+    g_resume_event = kSbEventIdInvalid;
+    if (!g_resume_on_reveal) return;
+    const int ps = matte_cobalt_player_state();
+    if (ps == 2) {
+        g_resume_on_reveal = false;
+        return;
+    }
+    if (ps == 1) {
+        g_resume_on_reveal = false;
+        std::fprintf(stderr, "[matte-cobalt] resuming playback after reveal\n");
+        matte_cobalt_send_key(kSbKeyMediaPlayPause);
+        return;
+    }
+    if (--g_resume_tries > 0) {
+        g_resume_event = SbEventSchedule(resume_after_reveal, nullptr, 250000);
+    } else {
+        g_resume_on_reveal = false;
+    }
+}
+
 void matte_cobalt_visibility(bool visible, bool suspended) {
     static int state = 0;
-    const int target = suspended ? 3 : visible ? 0 : 1;
+    // Matte ends the stream of a covered app. Conceal makes Evergreen drop its
+    // player and Reveal makes a new one at the same place; Blur alone would
+    // leave it with a player whose stream is gone.
+    const int target = suspended ? 3 : visible ? 0 : 2;
+    if (state < 2 && target >= 2) {
+        cancel_resume_on_reveal();
+        if (matte_cobalt_player_state() == 2) g_resume_on_reveal = true;
+    }
     const SbEventType down[] = {kSbEventTypeBlur, kSbEventTypeConceal, kSbEventTypeFreeze};
     const SbEventType up[] = {kSbEventTypeFocus, kSbEventTypeReveal, kSbEventTypeUnfreeze};
     while (state != target && g_cobalt_event_handle) {
@@ -1342,6 +1388,10 @@ void matte_cobalt_visibility(bool visible, bool suspended) {
         if (ev.type == kSbEventTypeFocus) interactive_ui();
         ev.timestamp = now_mono_us();
         g_cobalt_event_handle(&ev);
+    }
+    if (state == 0 && g_resume_on_reveal && g_resume_event == kSbEventIdInvalid) {
+        g_resume_tries = 12;
+        g_resume_event = SbEventSchedule(resume_after_reveal, nullptr, 250000);
     }
 }
 
@@ -1406,6 +1456,7 @@ void matte_cobalt_on_vsync(void) {
 }
 
 void matte_cobalt_stop(void) {
+    cancel_resume_on_reveal();
     matte_cobalt_visibility(false, true);
     if (g_cobalt_event_handle) {
         SbEvent ev{};

@@ -3,6 +3,11 @@ var media = new MediaSource();
 var video = document.createElement('video');
 video.style.cssText = 'position:absolute;left:0;top:0;width:50%;height:50%';
 document.body.appendChild(video);
+video.addEventListener('ended', function () {
+    var report = new XMLHttpRequest();
+    report.open('GET', '/ended');
+    report.send();
+});
 media.addEventListener('sourceopen', function () {
     var pending = 2;
     function append(path, mime) {

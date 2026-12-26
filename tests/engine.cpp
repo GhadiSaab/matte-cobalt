@@ -4,6 +4,11 @@
 #include <cstring>
 #include "starboard/event.h"
 
+// How many events came, for the host's test.
+extern "C" {
+unsigned engine_events = 0;
+}
+
 extern "C" void SbEventHandle(const SbEvent* event) {
     static const SbEventType expected[] = {
         kSbEventTypeStart, kSbEventTypeBlur, kSbEventTypeConceal,
@@ -18,7 +23,7 @@ extern "C" void SbEventHandle(const SbEvent* event) {
     }
     if (event->type == kSbEventTypeLink)
         assert(!strcmp(static_cast<const char*>(event->data), "https://www.youtube.com/tv"));
-    static unsigned i = 0;
+    unsigned& i = engine_events;
     assert(i < sizeof(expected) / sizeof(*expected));
     assert(event->type == expected[i++]);
 }
