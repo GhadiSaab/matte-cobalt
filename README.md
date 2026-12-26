@@ -107,13 +107,11 @@ script above remains useful for local development.
 sh tools/multi.sh ../tvos/output/intel/target ../tvos/output/rpi3/target
 ```
 
-Releases are automatic: after each push to main with a `feat` or `fix`
-commit (anything but chore, ci, docs, style, test, refactor or build),
-`.github/workflows/auto-release.yml` bumps the patch version in
-`manifest.json`, tags it, and `release.yml` runs `tools/multi.sh` against
-the Bootlin glibc sysroots Matte's images use, signs with the
-`MATTE_APP_KEY` secret and publishes the index to ghcr as `latest`. To
-release by hand, bump `manifest.json` and push the tag.
+A release is a tag. Bump the version in `manifest.json` through a pull
+request, then push the tag `vX.Y.Z` on that commit of `main`: `release.yml`
+runs `tools/multi.sh` against the Bootlin glibc sysroots Matte's images use,
+signs with the `MATTE_APP_KEY` secret and publishes the index to ghcr as
+`latest`. Merging a feature or a fix publishes nothing by itself.
 
 The OCI artifact carries `assets/icon.png` (shown in Settings and beside
 notifications) and `assets/banner.png`, Cobalt's tile on Matte's Home and
