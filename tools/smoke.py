@@ -17,6 +17,8 @@ import threading
 import time
 
 no_gpu = '--no-gpu' in sys.argv
+# SIGTERM in place of Matte's stop (with --no-gpu: before Cobalt has a size).
+term = '--term' in sys.argv
 notifications = []
 quit_requested = threading.Event()
 cover = '--cover' in sys.argv  # another app over a playing video
@@ -232,6 +234,11 @@ with tempfile.TemporaryDirectory() as root:
             time.sleep(.01)
         event('lifecycle', 'open', intent=dict(kind='uri', uri=f'http://127.0.0.1:{server.server_port}/'))
         time.sleep(.05)
+        if term and no_gpu:
+            proc.terminate()
+            assert proc.wait(timeout=5) == 0
+            print('SIGTERM at launch: clean exit')
+            sys.exit(0)
         event('ui', 'resize', width=3840, height=2160)
         if no_gpu:
             assert proc.wait(timeout=5) == 0
@@ -291,7 +298,10 @@ with tempfile.TemporaryDirectory() as root:
                 assert 0 < rate <= 32, 'GPU animation should settle below 32 fps'
             event('ui', 'frame')
             time.sleep(1/60)
-        event('lifecycle', 'stop')
+        if term:
+            proc.terminate()
+        else:
+            event('lifecycle', 'stop')
         assert proc.wait(timeout=6) == 0
         print(profile, "commits before suspend", before, "total", len(commits))
         if media:

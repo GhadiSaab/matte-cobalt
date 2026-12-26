@@ -16,6 +16,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/random.h>
@@ -33,6 +34,7 @@
 #include <mutex>
 #include <queue>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -1270,7 +1272,34 @@ void SbSpeechSynthesisSpeak(const char*) {}
 // ============================================================================
 // 9. Public C Bridge for Rust host (matte_cobalt_bridge.h)
 // ============================================================================
+static int g_term_fd = -1;
+
 extern "C" {
+bool matte_cobalt_catch_term(void (*stop)(void)) {
+    if (g_term_fd >= 0) return false;
+    g_term_fd = eventfd(0, EFD_CLOEXEC);
+    if (g_term_fd < 0) return false;
+    std::thread([stop] {
+        eventfd_t count;
+        for (;;) {
+            if (eventfd_read(g_term_fd, &count) == 0) stop();
+            else if (errno != EINTR) return;
+        }
+    }).detach();
+    struct sigaction action{};
+    // Only what is safe in a signal handler: one write.
+    action.sa_handler = [](int) {
+        const int saved = errno;
+        const uint64_t one = 1;
+        ssize_t r = write(g_term_fd, &one, sizeof one);
+        (void)r;
+        errno = saved;
+    };
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    return sigaction(SIGTERM, &action, nullptr) == 0 && sigaction(SIGINT, &action, nullptr) == 0;
+}
+
 bool matte_cobalt_start(const CobaltConfig* cfg) {
     if (!cfg || !cfg->lib_path || !cfg->url) return false;
     g_content_dir = cfg->content_dir ? cfg->content_dir : "";

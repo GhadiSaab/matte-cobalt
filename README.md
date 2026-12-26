@@ -129,12 +129,14 @@ cargo test --locked
 make test
 cargo build --locked
 python3 tools/smoke.py target/debug/matte-cobalt --no-gpu
+python3 tools/smoke.py target/debug/matte-cobalt --no-gpu --term
 for profile in 720p 1080p native; do
     COBALT_UI=$profile python3 tools/smoke.py target/debug/matte-cobalt
 done
 ```
 
-The smoke test uses a local animation and simulated Matte sockets. It checks
+With `--term` it stops Cobalt with SIGTERM, as appd does, in place of Matte's
+stop event. The smoke test uses a local animation and simulated Matte sockets. It checks
 GPU buffer export, rejection recovery, display mode changes and re-entering
 a focusable local Search control with OK after Back and suspend/resume. Use a
 real Matte device for playback, ad transitions, A/V sync, thermal behavior,

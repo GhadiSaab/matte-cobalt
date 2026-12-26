@@ -17,6 +17,7 @@ extern CobaltStreamCallback g_matte_stream_cb;
 extern void (*g_matte_bounds)(void*, int, int, int, int);
 static int bytes_freed, errors, destroyed, opens, video = -1;
 static int bounds_width;
+static int term_pipe[2];
 
 int main(int argc, char**) {
     char dir[] = "/tmp/cobalt-test-XXXXXX";
@@ -63,6 +64,16 @@ int main(int argc, char**) {
     assert(SbStorageCloseRecord(record));
     assert(SbStorageDeleteRecord("settings"));
     assert(rmdir(dir) == 0);
+
+    // SIGTERM reaches the host: PID 1 would ignore it, others would die.
+    assert(pipe(term_pipe) == 0);
+    assert(matte_cobalt_catch_term([] { assert(write(term_pipe[1], "t", 1) == 1); }));
+    for (int sig : {SIGTERM, SIGINT}) {
+        raise(sig);
+        pollfd told{term_pipe[0], POLLIN, 0};
+        char byte;
+        assert(poll(&told, 1, 2000) == 1 && read(term_pipe[0], &byte, 1) == 1);
+    }
 
     // Due callbacks can cancel another due callback before it begins.
     SbEventId other;
