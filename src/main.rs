@@ -385,6 +385,44 @@ fn launch_uri(uri: &str) -> bool {
     }
     uri.strip_prefix(TV_URL)
         .is_some_and(|tail| tail.is_empty() || tail.starts_with(['/', '?', '#']))
+        && stays_in_path(uri)
+}
+
+/// Whether Evergreen loads the path as it is written. It resolves `..`, also
+/// percent-encoded, takes a backslash for a slash and drops tabs and line
+/// breaks: any of these could lead out of /tv, to a page that never leaves the
+/// splash screen.
+fn stays_in_path(uri: &str) -> bool {
+    let path = uri.split(['?', '#']).next().unwrap_or_default();
+    let lower = path.to_ascii_lowercase();
+    !uri.contains(|c: char| c.is_ascii_control())
+        && !path.contains('\\')
+        && !["%2e", "%2f", "%5c"].iter().any(|e| lower.contains(e))
+        && !path.split('/').any(|segment| matches!(segment, "." | ".."))
+}
+
+#[test]
+fn links_stay_under_tv() {
+    for tail in [
+        "/../robots.txt",
+        "/..",
+        "/./../robots.txt",
+        "/a/../../robots.txt",
+        "/%2e%2E/robots.txt",
+        "/.%2e/robots.txt",
+        "/..%2Frobots.txt",
+        "/..%5crobots.txt",
+        "/..\\robots.txt",
+        "/.\t./robots.txt",
+        "/.\n./robots.txt",
+        "/../robots.txt?v=x",
+    ] {
+        assert!(!launch_uri(&format!("{TV_URL}{tail}")), "{tail:?}");
+    }
+    // Only the path is resolved, and dots within a name are only a name.
+    for tail in ["", "/", "/a..b", "?v=x&u=%2F..%2e/../", "#/watch?v=../x"] {
+        assert!(launch_uri(&format!("{TV_URL}{tail}")), "{tail:?}");
+    }
 }
 
 #[test]
