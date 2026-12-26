@@ -1,6 +1,7 @@
 #include "matte_cobalt_bridge.h"
 #include "starboard/event.h"
 #include "starboard/player.h"
+#include "starboard/socket_waiter.h"
 #include "starboard/storage.h"
 #include <cstdlib>
 #include <dlfcn.h>
@@ -9,7 +10,10 @@
 #include <cassert>
 #include <cstring>
 #include <string>
+#include <chrono>
+#include <thread>
 #include <poll.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <vector>
 
@@ -80,6 +84,57 @@ int main(int argc, char**) {
     SbEventSchedule([](void* id) { SbEventCancel(*static_cast<SbEventId*>(id)); }, &other, 0);
     other = SbEventSchedule([](void*) { assert(false); }, nullptr, 0);
     matte_cobalt_dispatch();
+    // A wait ends for a wake-up or when its time is up, and for nothing else.
+    {
+        using namespace std::chrono;
+        auto waiter = SbSocketWaiterCreate();
+        auto timed = [&](int64_t us, SbSocketWaiterResult expected) {
+            auto start = steady_clock::now();
+            assert(SbSocketWaiterWaitTimed(waiter, us) == expected);
+            return duration_cast<microseconds>(steady_clock::now() - start).count();
+        };
+        timed(0, kSbSocketWaiterResultTimedOut);
+        assert(timed(300, kSbSocketWaiterResultTimedOut) >= 300);
+
+        // Each wake-up ends one wait.
+        SbSocketWaiterWakeUp(waiter);
+        SbSocketWaiterWakeUp(waiter);
+        timed(1000000, kSbSocketWaiterResultWokenUp);
+        timed(1000000, kSbSocketWaiterResultWokenUp);
+        timed(0, kSbSocketWaiterResultTimedOut);
+
+        // These wrapped around as 32-bit milliseconds, to 0 and to forever.
+        for (int64_t us : {(int64_t{1} << 32) * 1000, INT64_MAX}) {
+            std::thread wake([&] {
+                std::this_thread::sleep_for(milliseconds(30));
+                SbSocketWaiterWakeUp(waiter);
+            });
+            assert(timed(us, kSbSocketWaiterResultWokenUp) >= 20000);
+            wake.join();
+        }
+
+        // Neither a ready socket nor a signal cuts the wait short.
+        static int served;
+        SbSocketAddress any{};
+        any.type = kSbSocketAddressTypeIpv4;
+        any.address[0] = 127;
+        any.address[3] = 1;
+        auto receiver = SbSocketCreate(kSbSocketAddressTypeIpv4, kSbSocketProtocolUdp);
+        assert(SbSocketBind(receiver, &any) == kSbSocketOk && SbSocketGetLocalAddress(receiver, &any));
+        assert(SbSocketSendTo(receiver, "x", 1, &any) == 1);
+        assert(SbSocketWaiterAdd(waiter, receiver, nullptr,
+            [](SbSocketWaiter, SbSocket s, void*, int) {
+                char byte;
+                assert(SbSocketReceiveFrom(s, &byte, 1, nullptr) == 1);
+                ++served;
+            }, kSbSocketWaiterInterestRead, true));
+        signal(SIGALRM, [](int) {});
+        itimerval alarm{{}, {0, 10000}};
+        assert(setitimer(ITIMER_REAL, &alarm, nullptr) == 0);
+        assert(timed(50000, kSbSocketWaiterResultTimedOut) >= 50000 && served == 1);
+        assert(SbSocketWaiterRemove(waiter, receiver) && SbSocketDestroy(receiver));
+        assert(SbSocketWaiterDestroy(waiter));
+    }
     // Check both sides of the HD boundary, including a return to HD.
     constexpr int MiB = 1024 * 1024;
     for (auto codec : {kSbMediaVideoCodecVp9, kSbMediaVideoCodecAv1}) {

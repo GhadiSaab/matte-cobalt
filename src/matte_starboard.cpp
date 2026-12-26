@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
@@ -1159,7 +1160,8 @@ struct SbSocketWaiterPrivate {
 extern "C" {
 SbSocketWaiter SbSocketWaiterCreate() {
     int ep = epoll_create1(EPOLL_CLOEXEC);
-    int wf = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    // A semaphore: each wake-up ends one wait.
+    int wf = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC | EFD_SEMAPHORE);
     if (ep < 0 || wf < 0) { if (ep >= 0) close(ep); if (wf >= 0) close(wf); return kSbSocketWaiterInvalid; }
     struct epoll_event ev{};
     ev.events = EPOLLIN;
@@ -1199,39 +1201,52 @@ void SbSocketWaiterWakeUp(SbSocketWaiter w) {
     ssize_t r = write(w->wakefd, &one, sizeof(one));
     (void)r;
 }
+// Leaves only for a wake-up or after at least `duration_us`: sockets are served,
+// and signals ignored, in between.
 SbSocketWaiterResult SbSocketWaiterWaitTimed(SbSocketWaiter w, int64_t duration_us) {
     if (!SbSocketWaiterIsValid(w)) return kSbSocketWaiterResultInvalid;
-    int timeout_ms = (duration_us < 0) ? -1 : (int)(duration_us / 1000);
-    struct epoll_event evs[32];
-    int n = epoll_wait(w->epfd, evs, 32, timeout_ms);
-    if (n <= 0) return kSbSocketWaiterResultTimedOut;
-    bool woke = false;
-    for (int i = 0; i < n; ++i) {
-        int fd = evs[i].data.fd;
-        if (fd == w->wakefd) {
-            uint64_t v;
-            ssize_t r = read(w->wakefd, &v, sizeof(v));
-            (void)r;
-            woke = true;
-            continue;
+    const int64_t start = now_mono_us();
+    // Starboard's "forever" is the largest number; ours is negative.
+    const bool forever = duration_us < 0 || duration_us > INT64_MAX - start;
+    for (;;) {
+        int timeout_ms = -1;
+        if (!forever) {
+            // Rounded up: 0 for what is left of a millisecond would spin.
+            const int64_t left = std::max<int64_t>(start + duration_us - now_mono_us(), 0);
+            timeout_ms = (int)std::min<int64_t>(left / 1000 + (left % 1000 != 0), INT_MAX);
         }
-        auto it = w->entries.find(fd);
-        if (it == w->entries.end()) continue;
-        WaiterEntry ent = it->second;
-        int ready = 0;
-        if (evs[i].events & (EPOLLIN | EPOLLERR | EPOLLHUP)) ready |= kSbSocketWaiterInterestRead;
-        if (evs[i].events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) ready |= kSbSocketWaiterInterestWrite;
-        ready &= ent.interests;
-        if (!ent.persistent) {
-            epoll_ctl(w->epfd, EPOLL_CTL_DEL, fd, nullptr);
-            w->entries.erase(it);
+        struct epoll_event evs[32];
+        int n = epoll_wait(w->epfd, evs, 32, timeout_ms);
+        if (n < 0 && errno != EINTR) return kSbSocketWaiterResultInvalid;
+        bool woke = false;
+        for (int i = 0; i < n; ++i) {
+            int fd = evs[i].data.fd;
+            if (fd == w->wakefd) {
+                uint64_t v;
+                ssize_t r = read(w->wakefd, &v, sizeof(v));
+                (void)r;
+                woke = true;
+                continue;
+            }
+            auto it = w->entries.find(fd);
+            if (it == w->entries.end()) continue;
+            WaiterEntry ent = it->second;
+            int ready = 0;
+            if (evs[i].events & (EPOLLIN | EPOLLERR | EPOLLHUP)) ready |= kSbSocketWaiterInterestRead;
+            if (evs[i].events & (EPOLLOUT | EPOLLERR | EPOLLHUP)) ready |= kSbSocketWaiterInterestWrite;
+            ready &= ent.interests;
+            if (!ent.persistent) {
+                epoll_ctl(w->epfd, EPOLL_CTL_DEL, fd, nullptr);
+                w->entries.erase(it);
+            }
+            if (ready) ent.callback(w, ent.socket, ent.context, ready);
         }
-        if (ready) ent.callback(w, ent.socket, ent.context, ready);
+        if (woke) return kSbSocketWaiterResultWokenUp;
+        if (!forever && now_mono_us() - start >= duration_us) return kSbSocketWaiterResultTimedOut;
     }
-    return woke ? kSbSocketWaiterResultWokenUp : kSbSocketWaiterResultTimedOut;
 }
 void SbSocketWaiterWait(SbSocketWaiter w) {
-    while (SbSocketWaiterWaitTimed(w, -1) != kSbSocketWaiterResultWokenUp) {}
+    SbSocketWaiterWaitTimed(w, -1);
 }
 }
 
