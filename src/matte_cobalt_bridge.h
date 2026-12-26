@@ -30,8 +30,8 @@ typedef void (*CobaltDmabufCallback)(
 
 // Prototype (poc/punch-out): the player hands its stream to Matte's player.
 // op: MATTE_STREAM_*; for OPEN, the pipes' read ends (-1: none), which the
-// callee owns from then on, the sound's offset from the picture, and the
-// stream's number.
+// callee owns from then on, the sound's offset from the picture, the stream's
+// number and its frame rate, a fraction the TV may follow (0/0: it may not).
 #define MATTE_STREAM_OPEN 0
 #define MATTE_STREAM_PLAY 1
 #define MATTE_STREAM_PAUSE 2
@@ -42,7 +42,9 @@ typedef void (*CobaltStreamCallback)(
     int video_fd,
     int audio_fd,
     int64_t audio_offset_ms,
-    uint32_t stream
+    uint32_t stream,
+    uint32_t rate_num,
+    uint32_t rate_den
 );
 
 #define MATTE_STREAM_EVENT_PROGRESS 0

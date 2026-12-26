@@ -27,6 +27,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -48,6 +49,7 @@ extern bool g_matte_pi3;
 extern CobaltStreamCallback g_matte_stream_cb;
 extern void* g_matte_stream_ud;
 extern void (*g_matte_bounds)(void*, int, int, int, int);
+extern uint32_t g_win_width, g_win_height;
 extern void (*g_matte_speed)();
 
 namespace {
@@ -60,6 +62,47 @@ constexpr size_t kAudioLow = 192 * 1024;
 constexpr int kPrerollSamples = 8;
 
 using Clock = std::chrono::steady_clock;
+
+// Neither the page nor the container says a video's frame rate, but the TV's
+// refresh rate should follow it: the times of its first pictures tell. WebM
+// rounds them to 1 ms, and 23.976 differs from 24, or 59.94 from 60, by 1 ms
+// in a second: two seconds of video say which.
+struct FrameRate { uint32_t num = 0, den = 0; };
+constexpr int64_t kRateSpanUs = 2000000;
+constexpr size_t kRateBytes = 4 * 1024 * 1024;  // no more than this to know it
+constexpr auto kRateWait = std::chrono::seconds(1);  // and no longer
+
+FrameRate frame_rate(std::vector<int64_t> times) {
+    static const FrameRate kRates[] = {
+        {24000, 1001}, {24, 1}, {25, 1}, {30000, 1001}, {30, 1}, {48000, 1001},
+        {48, 1}, {50, 1}, {60000, 1001}, {60, 1},
+    };
+    std::sort(times.begin(), times.end());
+    if (times.empty() || times.back() - times.front() < kRateSpanUs) return {};
+    FrameRate best;
+    double best_error = 1100;  // us: rounded to 1 ms, whichever way
+    for (auto r : kRates) {
+        const double frame = 1e6 * r.den / r.num;
+        double low = 0, high = 0;
+        int64_t last = -1;
+        size_t shown = 0;
+        for (int64_t t : times) {
+            const int64_t n = std::llround((t - times.front()) / frame);
+            const double off = (t - times.front()) - n * frame;
+            low = std::min(low, off);
+            high = std::max(high, off);
+            shown += n != last;
+            last = n;
+        }
+        // Each picture its own, with few missing: 25 fps isn't 50.
+        const bool regular = shown == times.size() && (size_t)last + 1 <= shown + shown / 10;
+        if (regular && high - low < best_error) {
+            best_error = high - low;
+            best = r;
+        }
+    }
+    return best;
+}
 
 void put16(std::vector<uint8_t>& b, uint16_t v) {
     b.push_back(v & 0xff);
@@ -269,6 +312,11 @@ struct SbPlayerPrivate {
     struct SizeChange { int64_t pts; int width, height; };
     std::deque<SizeChange> sizes;
     int input_width = 0, input_height = 0;
+    // The video's, once known: the same after a seek. Its first pictures'
+    // times until then, and since when we wait for more.
+    FrameRate frame_rate;
+    std::vector<int64_t> times;
+    Clock::time_point times_since;
     Adts adts;
 
     int ticket = SB_PLAYER_INITIAL_TICKET;
@@ -325,9 +373,9 @@ std::atomic<uint32_t> g_streams{0};
 std::atomic<bool> g_held{false};
 
 void stream_call(int op, int vfd = -1, int afd = -1, int64_t offset_ms = 0,
-                 uint32_t stream = 0) {
+                 uint32_t stream = 0, FrameRate rate = {}) {
     if (g_matte_stream_cb) {
-        g_matte_stream_cb(g_matte_stream_ud, op, vfd, afd, offset_ms, stream);
+        g_matte_stream_cb(g_matte_stream_ud, op, vfd, afd, offset_ms, stream, rate.num, rate.den);
     } else {
         if (vfd >= 0) ::close(vfd);
         if (afd >= 0) ::close(afd);
@@ -375,6 +423,7 @@ void drop_stream(SbPlayerPrivate* p) {
     p->aw.reset();
     p->held.clear();
     p->held_bytes = 0;
+    p->times.clear();
     p->failed = false;
     p->have_v0 = p->have_a0 = false;
     p->vsamples = p->asamples = 0;
@@ -404,6 +453,25 @@ int64_t stream_time(SbPlayerPrivate* p, int64_t pts) {
     return (pts - p->v0) * kLeadUs / (p->seek_to - p->v0);
 }
 
+// The video spans the screen one way at least: not a preview in a page. Nor
+// a Short, higher than wide: a TV goes black while it changes its refresh
+// rate, and each of them may have another.
+bool fills_screen(SbPlayerPrivate* p) {
+    if (p->render_width == 0) return true;
+    if (p->render_width < p->render_height) return false;
+    return (p->x <= 0 && p->render_width >= (int)g_win_width) ||
+           (p->y <= 0 && p->render_height >= (int)g_win_height);
+}
+
+// Whether to hold the stream a little more, to know its frame rate.
+bool wait_for_rate(SbPlayerPrivate* p) {
+    if (!p->has_video || p->frame_rate.num || !fills_screen(p)) return false;
+    p->frame_rate = frame_rate(p->times);
+    return !p->frame_rate.num && !p->video_eos && !p->times.empty() &&
+           p->times.back() - p->times.front() < kRateSpanUs &&
+           p->held_bytes < kRateBytes && Clock::now() - p->times_since < kRateWait;
+}
+
 // Both streams have begun (or the only one has): open Matte's side.
 void open_stream(SbPlayerPrivate* p) {
     p->base_us = stream_base(p);
@@ -424,12 +492,13 @@ void open_stream(SbPlayerPrivate* p) {
         return;
     }
     int64_t offset_ms = p->has_video && p->has_audio ? (p->a0 - p->base_us) / 1000 : 0;
-    std::fprintf(stderr, "[punch-out] open stream at %.3fs (video %d, sound %d, offset %lld ms)\n",
-                 p->base_us / 1e6, p->has_video, p->has_audio, (long long)offset_ms);
+    const FrameRate rate = fills_screen(p) ? p->frame_rate : FrameRate{};
+    std::fprintf(stderr, "[punch-out] open stream at %.3fs (video %d, sound %d, offset %lld ms, %u/%u fps)\n",
+                 p->base_us / 1e6, p->has_video, p->has_audio, (long long)offset_ms, rate.num, rate.den);
     if (p->opened) p->stale_ends++;  // the shell replaces the one before
     p->opened = true;
     p->stream = ++g_streams;
-    stream_call(MATTE_STREAM_OPEN, vfd, afd, offset_ms, p->stream);
+    stream_call(MATTE_STREAM_OPEN, vfd, afd, offset_ms, p->stream, rate);
     if (p->has_video && g_matte_bounds)
         g_matte_bounds(g_matte_stream_ud,p->x,p->y,p->render_width,p->render_height);
     if (p->rate > 0 && !g_held) stream_call(MATTE_STREAM_PLAY);
@@ -812,6 +881,10 @@ void SbPlayerWriteSamples(SbPlayer player, SbMediaType type, const SbPlayerSampl
                     p->have_v0 = true;
                     p->v0 = s.timestamp;
                 }
+                if (!p->vw && !p->frame_rate.num) {
+                    if (p->times.empty()) p->times_since = Clock::now();
+                    p->times.push_back(s.timestamp);
+                }
                 item = ivf_frame(stream_time(p, s.timestamp), data, s.buffer_size);
                 p->vsamples++;
                 p->frames++;
@@ -864,7 +937,7 @@ void SbPlayerWriteSamples(SbPlayer player, SbMediaType type, const SbPlayerSampl
         if (p->dealloc_cb && s.buffer) p->dealloc_cb(p, p->context, s.buffer);
     }
     if (p->failed) return;
-    if (!p->vw && !p->aw && (!p->has_video || p->have_v0) && (!p->has_audio || p->have_a0)) {
+    if (!p->vw && !p->aw && (!p->has_video || p->have_v0) && (!p->has_audio || p->have_a0) && !wait_for_rate(p)) {
         open_stream(p);
     }
     maybe_present(p, ticket);
@@ -892,7 +965,7 @@ void SbPlayerWriteEndOfStream(SbPlayer player, SbMediaType type) {
         if (p->aw) p->aw->end();
     }
     if (p->failed) return;
-    if (!p->vw && !p->aw && (!p->has_video || p->have_v0) && (!p->has_audio || p->have_a0)) {
+    if (!p->vw && !p->aw && (!p->has_video || p->have_v0) && (!p->has_audio || p->have_a0) && !wait_for_rate(p)) {
         open_stream(p);
     }
     maybe_present(p, p->ticket);

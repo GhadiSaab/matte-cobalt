@@ -54,7 +54,7 @@ static void refused_streams(SbPlayerCreationParam param) {
     static int failed, closes;
     static uint32_t last;
     const auto before = g_matte_stream_cb;
-    g_matte_stream_cb = [](void*, int op, int v, int, int64_t, uint32_t stream) {
+    g_matte_stream_cb = [](void*, int op, int v, int, int64_t, uint32_t stream, uint32_t, uint32_t) {
         if (op == MATTE_STREAM_OPEN) {
             close(v);
             last = stream;
@@ -65,6 +65,7 @@ static void refused_streams(SbPlayerCreationParam param) {
         auto player = SbPlayerCreate(kSbWindowInvalid, &param, nullptr, nullptr, nullptr,
             [](SbPlayer, void*, SbPlayerError, const char*) { ++failed; }, nullptr, nullptr);
         assert(SbPlayerIsValid(player));
+        SbPlayerSetBounds(player, 0, 100, 100, 640, 360);  // a preview opens at once
         return player;
     };
     char sample[100]{};
@@ -120,7 +121,7 @@ static void starts_at_the_seek(SbPlayerCreationParam param) {
     static int fd;
     static int64_t offset;
     const auto before = g_matte_stream_cb;
-    g_matte_stream_cb = [](void*, int op, int v, int a, int64_t offset_ms, uint32_t) {
+    g_matte_stream_cb = [](void*, int op, int v, int a, int64_t offset_ms, uint32_t, uint32_t, uint32_t) {
         if (op != MATTE_STREAM_OPEN) return;
         fd = v;
         if (a >= 0) close(a);
@@ -176,6 +177,93 @@ static void starts_at_the_seek(SbPlayerCreationParam param) {
         SbPlayerDestroy(player);
         matte_cobalt_stream_event(MATTE_STREAM_EVENT_ENDED, 0, false, false, -1, nullptr);
     }
+    g_matte_stream_cb = before;
+}
+
+// The TV follows the frame rate of a video that fills the screen. The times of
+// its pictures say what it is, rounded to 1 ms.
+static void tells_the_frame_rate(SbPlayerCreationParam param) {
+    static uint32_t num, den;
+    static int opened;
+    const auto before = g_matte_stream_cb;
+    g_matte_stream_cb = [](void*, int op, int v, int, int64_t, uint32_t, uint32_t n, uint32_t d) {
+        if (op != MATTE_STREAM_OPEN) return;
+        close(v);
+        ++opened;
+        num = n;
+        den = d;
+    };
+    char sample[100]{};
+    SbPlayerSampleInfo s{};
+    s.buffer = sample;
+    s.buffer_size = sizeof sample;
+    auto play = [&](uint32_t n, uint32_t d, int width, int64_t from, int skip, int height = 0) {
+        auto player = SbPlayerCreate(kSbWindowInvalid, &param, nullptr, nullptr, nullptr, nullptr,
+                                     nullptr, nullptr);
+        assert(SbPlayerIsValid(player));
+        SbPlayerSetBounds(player, 0, 0, 0, width, height ? height : width * 9 / 16);
+        SbPlayerSeek(player, from, 1);
+        opened = num = den = 0;
+        int written = 0;
+        for (int i = 0; i < 300 && !opened; ++i) {
+            if (skip && i % skip == skip - 1) continue;
+            s.timestamp = from + (int64_t)(i * 1000.0 * d / n) * 1000;
+            SbPlayerWriteSamples(player, kSbMediaTypeVideo, &s, 1);
+            ++written;
+        }
+        assert(opened == 1);
+        return std::make_pair(player, written);
+    };
+    auto end = [](SbPlayer player) {
+        SbPlayerDestroy(player);
+        matte_cobalt_stream_event(MATTE_STREAM_EVENT_ENDED, 0, false, false, -1, nullptr);
+    };
+    const uint32_t rates[][2] = {{24000, 1001}, {24, 1}, {25, 1}, {30000, 1001}, {30, 1},
+                                 {50, 1}, {60000, 1001}, {60, 1}};
+    for (auto& r : rates) {
+        for (int64_t from : std::vector<int64_t>{0, 7000, 3723456000}) {
+            auto [player, written] = play(r[0], r[1], 1920, from, 0);
+            assert(num == r[0] && den == r[1]);
+            // Known from then on: a seek waits for nothing.
+            opened = num = 0;
+            SbPlayerSeek(player, 60000000, 2);
+            s.timestamp = 60000000;
+            SbPlayerWriteSamples(player, kSbMediaTypeVideo, &s, 1);
+            assert(opened == 1 && num == r[0]);
+            end(player);
+            matte_cobalt_stream_event(MATTE_STREAM_EVENT_ENDED, 0, false, false, -1, nullptr);
+        }
+    }
+    // A preview opens at its first picture, and leaves the TV alone.
+    auto [preview, first] = play(25, 1, 640, 0, 0);
+    assert(first == 1 && num == 0 && den == 0);
+    end(preview);
+    // Nor does a Short. A film or a 4:3 video fills it one way.
+    end(play(30, 1, 607, 0, 0, 1080).first);
+    assert(num == 0 && den == 0);
+    end(play(24, 1, 1920, 0, 0, 804).first);
+    assert(num == 24 && den == 1);
+    end(play(25, 1, 1440, 0, 0, 1080).first);
+    assert(num == 25 && den == 1);
+    // A picture missing now and then changes nothing; a rate TVs don't have,
+    // or none, is not guessed.
+    end(play(25, 1, 1920, 0, 20).first);
+    assert(num == 25 && den == 1);
+    end(play(17, 1, 1920, 0, 0).first);
+    assert(num == 0 && den == 0);
+    // Little video at first: it doesn't wait for more than a second.
+    auto slow = SbPlayerCreate(kSbWindowInvalid, &param, nullptr, nullptr, nullptr, nullptr,
+                               nullptr, nullptr);
+    SbPlayerSeek(slow, 0, 1);
+    opened = num = 0;
+    s.timestamp = 0;
+    SbPlayerWriteSamples(slow, kSbMediaTypeVideo, &s, 1);
+    assert(!opened);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1010));
+    s.timestamp = 40000;
+    SbPlayerWriteSamples(slow, kSbMediaTypeVideo, &s, 1);
+    assert(opened == 1 && num == 0);
+    end(slow);
     g_matte_stream_cb = before;
 }
 
@@ -378,7 +466,7 @@ int main(int argc, char**) {
     assert(!supports("video/webm; codecs=avc1"));
     assert(SbMediaCanPlayMimeAndKeySystem("video/webm; codecs=\"vp9, opus\"", "") == kSbMediaSupportTypeNotSupported);
     assert(SbMediaCanPlayMimeAndKeySystem("audio/mp4; codecs=\"mp4a.40.2\"", "protected") == kSbMediaSupportTypeNotSupported);
-    g_matte_stream_cb = [](void*, int op, int v, int a, int64_t, uint32_t) {
+    g_matte_stream_cb = [](void*, int op, int v, int a, int64_t, uint32_t, uint32_t, uint32_t) {
         if (op == MATTE_STREAM_OPEN) {
             assert(a == -1 && v >= 0);
             video = v;
@@ -394,6 +482,7 @@ int main(int argc, char**) {
     param.audio_stream_info.codec = kSbMediaAudioCodecNone;
     refused_streams(param);
     starts_at_the_seek(param);
+    tells_the_frame_rate(param);
     auto player = SbPlayerCreate(kSbWindowInvalid, &param,
         [](SbPlayer, void*, const void*) { ++bytes_freed; }, nullptr,
         [](SbPlayer, void*, SbPlayerState s, int) { if (s == kSbPlayerStateDestroyed) ++destroyed; },
@@ -445,7 +534,7 @@ int main(int argc, char**) {
     static int asked, plays;
     g_matte_speed = [] { ++asked; };
     const auto stream = g_matte_stream_cb;
-    g_matte_stream_cb = [](void*, int op, int, int, int64_t, uint32_t) {
+    g_matte_stream_cb = [](void*, int op, int, int, int64_t, uint32_t, uint32_t, uint32_t) {
         plays += op == MATTE_STREAM_PLAY ? 1 : -1;
     };
     // As Evergreen changes the speed: it holds the video first.
