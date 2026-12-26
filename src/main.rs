@@ -1,5 +1,5 @@
 mod render;
-use matte_sdk::{App, Event, Rect, Waker};
+use matte_sdk::{App, Event, Intent, Rect, Waker};
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::sync::mpsc::RecvTimeoutError;
@@ -412,7 +412,8 @@ fn main() {
     let (w, h) = loop {
         match app.next_event() {
             Some(Event::Resize(w, h)) if w > 0 && h > 0 => break (w, h),
-            Some(Event::Open(Some(uri))) if launch_uri(&uri) => initial_url = uri,
+            Some(Event::Open(Intent::Launch)) => {}
+            Some(Event::Open(Intent::Uri(uri))) if launch_uri(&uri) => initial_url = uri,
             Some(Event::Closed | Event::Stop) | None => return,
             _ => {}
         }
@@ -651,7 +652,8 @@ fn main() {
                 Event::Resize(w, h) if w > 0 && h > 0 => {
                     pending_ratio = Some(output_ratio(w, h));
                 }
-                Event::Open(Some(uri)) if launch_uri(&uri) => {
+                Event::Open(Intent::Launch) => {}
+                Event::Open(Intent::Uri(uri)) if launch_uri(&uri) => {
                     pending_link = CString::new(uri).ok();
                 }
                 Event::Action(name) if visible && !suspended => {

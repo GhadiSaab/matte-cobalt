@@ -1,7 +1,7 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "id": "dev.ghadisaab.cobalt",
-  "version": "0.1.20",
+  "version": "0.2.0",
   "name": "Cobalt",
   "entrypoint": [
     "/app/bin/matte-cobalt"
@@ -27,7 +27,15 @@
   },
   "color": "#DC2626",
   "mono": "Co",
-  "handles": [
-    "https://www.youtube.com/tv"
+  "intents": [
+    {
+      "type": "launch"
+    },
+    {
+      "type": "uri",
+      "patterns": [
+        "https://www.youtube.com/tv"
+      ]
+    }
   ]
 }

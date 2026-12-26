@@ -19,7 +19,7 @@ rm -rf "$out"
 cargo run -q --manifest-path "$matte/src/Cargo.toml" -p matte-appctl -- \
     pack manifest.json dist/payload-x86_64 "$out" \
     --tag "$ver" --key dist/keys/key.pem --reference ghcr.io/ghadisaab/matte-cobalt --tag-signature \
-    --banner assets/banner.png
+    --icon assets/icon.png --banner assets/banner.png
 
 pub=$(cat dist/keys/key.pub)
 cat > dist/repo.toml <<REPO
