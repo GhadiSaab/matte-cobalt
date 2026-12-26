@@ -6,14 +6,21 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include "starboard/event.h"
+#include "starboard/file.h"
 #include "starboard/player.h"
 #include "starboard/socket_waiter.h"
 #include "starboard/storage.h"
+#include "starboard/system.h"
+#include <cerrno>
 #include <cstdlib>
 #include <dlfcn.h>
 #include <sys/resource.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <cassert>
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <chrono>
@@ -22,6 +29,18 @@
 #include <sys/time.h>
 #include <unistd.h>
 #include <vector>
+
+// In place of libc's: a signal may interrupt it, or cut it short.
+extern "C" ssize_t getrandom(void* out, size_t size, unsigned) noexcept {
+    static int calls;
+    if (calls++ % 2) {
+        errno = EINTR;
+        return -1;
+    }
+    size = std::min<size_t>(size, 256);
+    std::memset(out, 'r', size);
+    return size;
+}
 
 extern CobaltStreamCallback g_matte_stream_cb;
 extern void (*g_matte_bounds)(void*, int, int, int, int);
@@ -170,6 +189,25 @@ int main(int argc, char**) {
     assert(setrlimit(RLIMIT_FSIZE, &small) == 0);
     assert(!SbStorageWriteRecord(record,"new",3));
     assert(setrlimit(RLIMIT_FSIZE, &previous) == 0);
+    // The same for a file, and nothing is left beside it (rmdir below).
+    std::string file = std::string(dir) + "/file";
+    assert(setrlimit(RLIMIT_FSIZE, &previous) == 0);
+    assert(SbFileAtomicReplace(file.c_str(), "old", 3));
+    assert(setrlimit(RLIMIT_FSIZE, &small) == 0);
+    assert(!SbFileAtomicReplace(file.c_str(), "new", 3));
+    assert(setrlimit(RLIMIT_FSIZE, &previous) == 0);
+    std::string folder = std::string(dir) + "/folder";
+    assert(mkdir(folder.c_str(), 0700) == 0);
+    assert(!SbFileAtomicReplace(folder.c_str(), "new", 3) && rmdir(folder.c_str()) == 0);
+    char contents[4]{};
+    int fd = open(file.c_str(), O_RDONLY);
+    assert(read(fd, contents, 4) == 3 && !strcmp(contents, "old") && close(fd) == 0);
+    assert(SbFileAtomicReplace(file.c_str(), nullptr, 0) && unlink(file.c_str()) == 0);
+
+    // However little each call gives, the whole buffer is filled.
+    std::vector<char> random(1000);
+    SbSystemGetRandomData(random.data(), random.size());
+    assert(std::count(random.begin(), random.end(), 'r') == 1000);
     assert(SbStorageCloseRecord(record));
     record = SbStorageOpenRecord("settings");
     char saved[4]{};

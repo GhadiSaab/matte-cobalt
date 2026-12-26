@@ -927,8 +927,19 @@ int SbSystemGetErrorString(SbSystemError error, char* out_string, int string_len
 }
 void SbSystemGetRandomData(void* out_buffer, int buffer_size) {
     if (!out_buffer || buffer_size <= 0) return;
-    ssize_t r = getrandom(out_buffer, buffer_size, 0);
-    (void)r;
+    auto* out = static_cast<char*>(out_buffer);
+    // A signal can cut a read over 256 bytes short.
+    for (size_t left = buffer_size; left > 0;) {
+        ssize_t n = getrandom(out, left, 0);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            // Never pass off what was in the buffer as random: keys come of it.
+            std::fprintf(stderr, "[sb] getrandom: %s\n", std::strerror(errno));
+            std::abort();
+        }
+        out += n;
+        left -= n;
+    }
 }
 uint64_t SbSystemGetRandomUInt64() {
     uint64_t v = 0;
@@ -986,20 +997,31 @@ void SbThreadSamplerDestroy(SbThreadSampler /*s*/) {}
 SbThreadContext SbThreadSamplerFreeze(SbThreadSampler /*s*/) { return kSbThreadContextInvalid; }
 bool SbThreadSamplerThaw(SbThreadSampler /*s*/) { return false; }
 
-bool SbFileAtomicReplace(const char* path, const char* data, int64_t data_size) {
-    if (!path || (!data && data_size > 0)) return false;
-    std::string tmp = std::string(path) + ".tmp";
-    int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) return false;
-    int64_t written = 0;
-    while (written < data_size) {
-        ssize_t n = write(fd, data + written, data_size - written);
-        if (n <= 0) { close(fd); unlink(tmp.c_str()); return false; }
-        written += n;
+// Write a new file at `tmp` (a mkstemp template beside `path`), then put it in
+// the place of `path`. The old file stays on low disk space or an interrupted
+// write. The new one's descriptor, or -1.
+static int replace_file(std::string tmp, const char* path, const char* data, int64_t size) {
+    int fd = mkostemp(tmp.data(), O_CLOEXEC);
+    if (fd < 0) return -1;
+    int64_t done = 0;
+    while (done < size) {
+        ssize_t n = write(fd, data + done, size - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += n;
     }
-    fsync(fd);
-    close(fd);
-    return rename(tmp.c_str(), path) == 0;
+    if (done != size || fsync(fd) || rename(tmp.c_str(), path)) {
+        close(fd);
+        unlink(tmp.c_str());
+        return -1;
+    }
+    return fd;
+}
+
+bool SbFileAtomicReplace(const char* path, const char* data, int64_t data_size) {
+    if (!path || data_size < 0 || (!data && data_size > 0)) return false;
+    int fd = replace_file(std::string(path) + ".XXXXXX", path, data, data_size);
+    return fd >= 0 && close(fd) == 0;
 }
 }
 
@@ -1052,22 +1074,8 @@ int64_t SbStorageReadRecord(SbStorageRecord record, char* out_data, int64_t data
 }
 bool SbStorageWriteRecord(SbStorageRecord record, const char* data, int64_t data_size) {
     if (!SbStorageIsValidRecord(record) || data_size < 0 || (!data && data_size)) return false;
-    // Keep the old record available on low disk space or an interrupted write.
-    std::string tmp = g_storage_dir + "/.record-XXXXXX";
-    int fd = mkostemp(tmp.data(), O_CLOEXEC);
+    int fd = replace_file(g_storage_dir + "/.record-XXXXXX", record->path.c_str(), data, data_size);
     if (fd < 0) return false;
-    int64_t done = 0;
-    while (done < data_size) {
-        ssize_t n = write(fd, data + done, data_size - done);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        done += n;
-    }
-    if (done != data_size || fdatasync(fd) || rename(tmp.c_str(), record->path.c_str())) {
-        close(fd);
-        unlink(tmp.c_str());
-        return false;
-    }
     close(record->fd);
     record->fd = fd;
     return true;
