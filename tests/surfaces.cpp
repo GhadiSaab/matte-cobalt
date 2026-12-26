@@ -2,10 +2,17 @@
 // shell are done with it, and only once. EGL and GBM are stand-ins.
 #include "matte_cobalt_bridge.h"
 #include "starboard/egl.h"
+#include "starboard/key.h"
+#include "starboard/socket.h"
+#include "starboard/system.h"
 #include <EGL/egl.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <atomic>
 #include <cassert>
 #include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <thread>
 #include <unistd.h>
@@ -28,6 +35,33 @@ EGLint eglGetError() { return EGL_SUCCESS; }
 }
 
 static std::atomic<int> slot{-1};
+
+// A server that answers one of Evergreen's connections.
+static void server_answers() {
+    const int listener = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof at;
+    assert(bind(listener, reinterpret_cast<sockaddr*>(&at), len) == 0 && listen(listener, 1) == 0);
+    assert(getsockname(listener, reinterpret_cast<sockaddr*>(&at), &len) == 0);
+    auto client = SbSocketCreate(kSbSocketAddressTypeIpv4, kSbSocketProtocolTcp);
+    SbSocketAddress to{};
+    to.type = kSbSocketAddressTypeIpv4;
+    std::memcpy(to.address, &at.sin_addr, 4);
+    to.port = ntohs(at.sin_port);
+    SbSocketConnect(client, &to);
+    const int peer = accept(listener, nullptr, nullptr);
+    assert(peer >= 0 && send(peer, "x", 1, 0) == 1);
+    char got;
+    int n = -1;
+    for (int i = 0; i < 1000 && n < 1; i++, usleep(1000))
+        n = SbSocketReceiveFrom(client, &got, 1, nullptr);
+    assert(n == 1);
+    SbSocketDestroy(client);
+    close(peer);
+    close(listener);
+}
 
 int main() {
     char dir[] = "/tmp/cobalt-surfaces-XXXXXX";
@@ -62,6 +96,31 @@ int main() {
     assert(!surfaces[0].destroyed);
     assert(egl->eglDestroySurface(nullptr, first));
     assert(surfaces[0].destroyed == 1);
+
+    // The page drew: Back is its own. One that can't load any more takes no
+    // key, until a server answers and it draws again.
+    server_answers();
+    held = draw(second);
+    matte_cobalt_release_buffer(held);
+    matte_cobalt_send_key(kSbKeyEscape);
+    assert(!matte_cobalt_stop_requested());
+    auto cant_load = [] {
+        assert(SbSystemRaisePlatformError(kSbSystemPlatformErrorTypeConnectionError,
+            [](SbSystemPlatformErrorResponse, void*) {}, nullptr));
+        matte_cobalt_send_key(kSbKeyReturn);  // answered: a new try starts
+    };
+    cant_load();
+    server_answers();
+    held = draw(second);
+    matte_cobalt_send_key(kSbKeyEscape);
+    assert(!matte_cobalt_stop_requested());
+    matte_cobalt_release_buffer(held);
+    // The splash screen it kept is not a page.
+    cant_load();
+    held = draw(second);
+    matte_cobalt_release_buffer(held);
+    matte_cobalt_send_key(kSbKeyEscape);
+    assert(matte_cobalt_stop_requested());
 
     // The other way round: the window stays until its buffer comes back.
     held = draw(second);

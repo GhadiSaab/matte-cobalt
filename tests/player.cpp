@@ -140,7 +140,8 @@ int main(int argc, char**) {
     SbWindowDestroy(window);
 
     // A page that can't load, between two tries: there is no error to answer.
-    // Back goes to the page once a server was reached...
+    // A server that takes the connection and says nothing is not a page: Back
+    // still leaves (tests/surfaces.cpp has the page that drew).
     auto cant_load = [] {
         return SbSystemRaisePlatformError(kSbSystemPlatformErrorTypeConnectionError,
             [](SbSystemPlatformErrorResponse, void*) {}, nullptr);
@@ -165,14 +166,6 @@ int main(int argc, char**) {
     assert(SbSocketIsConnected(client));
     SbSocketDestroy(client);
     close(listener);
-    matte_cobalt_send_key(kSbKeyEscape);
-    assert(!matte_cobalt_stop_requested());
-
-    // ...and leaves when the next try fails too, even though Evergreen hid the
-    // splash screen for its own.
-    assert(cant_load());
-    SbSystemHideSplashScreen();
-    matte_cobalt_send_key(kSbKeyReturn);
     assert(!matte_cobalt_stop_requested());
     matte_cobalt_send_key(kSbKeyEscape);
     assert(matte_cobalt_stop_requested());
