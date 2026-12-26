@@ -127,6 +127,13 @@ int main(int argc, char**) {
     s.buffer_size = data.size();
     SbPlayerWriteSamples(player, kSbMediaTypeVideo, &s, 1);
     assert(opens == 1 && bounds_width == 640 && bytes_freed == 1);
+    // All zeros is the whole screen; other empty rectangles mean nothing.
+    SbPlayerSetBounds(player, 0, 0, 0, 0, 0);
+    assert(bounds_width == 0);
+    SbPlayerSetBounds(player, 0, 100, 100, 640, 360);
+    SbPlayerSetBounds(player, 0, 10, 10, 0, 0);
+    SbPlayerSetBounds(player, 0, 0, 0, 0, 360);
+    assert(bounds_width == 640);
     char header[32];
     assert(read(video, header, sizeof header) == 32 && !memcmp(header, "DKIF", 4));
     SbPlayerInfo info{};
