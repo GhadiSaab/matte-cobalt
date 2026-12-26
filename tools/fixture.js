@@ -34,3 +34,25 @@ video.addEventListener('error', function () {
     report.open('GET', '/failed');
     report.send();
 });
+if (coverPaused) {
+    // As YouTube does: a key that only pauses and one that only plays, and a
+    // page that plays its video on return whatever it did before.
+    ['play', 'pause'].forEach(function (name) {
+        video.addEventListener(name, function () {
+            var report = new XMLHttpRequest();
+            report.open('GET', '/' + name);
+            report.send();
+        });
+    });
+    video.addEventListener('timeupdate', function pauseOnce() {
+        video.removeEventListener('timeupdate', pauseOnce);
+        video.pause();
+    });
+    document.addEventListener('keydown', function (e) {
+        if (e.keyCode === 19) video.pause();
+        if (e.keyCode === 250) video.play();
+    });
+    document.addEventListener('visibilitychange', function () {
+        if (!document.hidden && !coverLeft) video.play();
+    });
+}

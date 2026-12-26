@@ -1521,42 +1521,76 @@ bool matte_cobalt_start(const CobaltConfig* cfg) {
 }
 
 extern "C" int matte_cobalt_player_state();
+extern "C" bool matte_cobalt_player_paused();
+extern "C" bool matte_cobalt_player_opened();
+extern "C" void matte_cobalt_player_hold(bool held);
 
-static bool g_resume_on_reveal = false;
-static int g_resume_tries = 0;
-static SbEventId g_resume_event = kSbEventIdInvalid;
+static void send_key(int sb_key);
 
-static void cancel_resume_on_reveal() {
-    g_resume_on_reveal = false;
-    g_resume_tries = 0;
-    if (g_resume_event != kSbEventIdInvalid) {
-        SbEventCancel(g_resume_event);
-        g_resume_event = kSbEventIdInvalid;
+// What the covered video did, to put back on Reveal. YouTube makes a new
+// player there and mostly starts it by itself, a paused one too. Sometimes it
+// leaves one that played paused, with no picture until a key is pressed.
+enum class Restore { kNothing, kPlay, kPause };
+static Restore g_restore = Restore::kNothing;
+static int g_restore_tries = 0;
+static SbEventId g_restore_event = kSbEventIdInvalid;
+
+static void cancel_restore() {
+    g_restore = Restore::kNothing;
+    matte_cobalt_player_hold(false);
+    if (g_restore_event != kSbEventIdInvalid) {
+        SbEventCancel(g_restore_event);
+        g_restore_event = kSbEventIdInvalid;
     }
 }
 
-// YouTube pauses on Conceal and leaves its recreated player paused with no
-// video frames on Reveal (a black screen until a key is pressed). If a video
-// was playing before being covered, send Play once the player is back.
-static void resume_after_reveal(void*) {
-    g_resume_event = kSbEventIdInvalid;
-    if (!g_resume_on_reveal) return;
-    const int ps = matte_cobalt_player_state();
-    if (ps == 2) {
-        g_resume_on_reveal = false;
-        return;
-    }
-    if (ps == 1) {
-        g_resume_on_reveal = false;
+// One key only plays and one only pauses: unlike the remote's, neither can do
+// the opposite when YouTube was faster.
+static void restore_play(void*) {
+    g_restore_event = kSbEventIdInvalid;
+    const int state = matte_cobalt_player_state();
+    if (state == 1) {
         std::fprintf(stderr, "[matte-cobalt] resuming playback after reveal\n");
-        matte_cobalt_send_key(kSbKeyMediaPlayPause);
+        send_key(kSbKeyPlay);
+    } else if (state != 2 && --g_restore_tries > 0) {
+        g_restore_event = SbEventSchedule(restore_play, nullptr, 250000);
         return;
     }
-    if (--g_resume_tries > 0) {
-        g_resume_event = SbEventSchedule(resume_after_reveal, nullptr, 250000);
-    } else {
-        g_resume_on_reveal = false;
+    cancel_restore();
+}
+
+// Evergreen sends sound only a little ahead of its clock. Paused as soon as it
+// plays, it would leave Matte's player without enough to open the stream, and
+// the screen black. So let the page play with Matte's player held, and pause
+// it once the picture is there. YouTube sometimes leaves the video paused by
+// itself: then make it play first, for the same reason.
+constexpr int64_t kPausePollUs = 20000;
+static int g_restore_playing = 0;
+static int g_restore_waiting = 0;
+static bool g_pause_sent = false;
+
+static void restore_pause(void*) {
+    g_restore_event = kSbEventIdInvalid;
+    if (matte_cobalt_player_state() == 2) {
+        // 3 s: Matte's player may never open it.
+        if (!g_pause_sent && (matte_cobalt_player_opened() || ++g_restore_playing > 150)) {
+            std::fprintf(stderr, "[matte-cobalt] keeping the video paused after reveal\n");
+            send_key(kSbKeyPause);
+            g_pause_sent = true;
+            g_restore_tries = 50;
+        }
+    } else if (g_pause_sent) {
+        cancel_restore();  // the page did it
+        return;
+    } else if (matte_cobalt_player_paused()) {
+        if (matte_cobalt_player_opened()) {
+            cancel_restore();  // paused, on its picture
+            return;
+        }
+        if (++g_restore_waiting == 25) send_key(kSbKeyPlay);  // after half a second
     }
+    if (--g_restore_tries > 0) g_restore_event = SbEventSchedule(restore_pause, nullptr, kPausePollUs);
+    else cancel_restore();
 }
 
 void matte_cobalt_visibility(bool visible, bool suspended) {
@@ -1567,8 +1601,12 @@ void matte_cobalt_visibility(bool visible, bool suspended) {
     // leave it with a player whose stream is gone.
     const int target = suspended ? 3 : visible ? 0 : 2;
     if (state < 2 && target >= 2) {
-        cancel_resume_on_reveal();
-        if (matte_cobalt_player_state() == 2) g_resume_on_reveal = true;
+        // Covered again before the page had its player back: still paused.
+        const bool paused = g_restore == Restore::kPause || matte_cobalt_player_paused();
+        cancel_restore();
+        matte_cobalt_player_hold(paused);
+        if (paused) g_restore = Restore::kPause;
+        else if (matte_cobalt_player_state() == 2) g_restore = Restore::kPlay;
     }
     const SbEventType down[] = {kSbEventTypeBlur, kSbEventTypeConceal, kSbEventTypeFreeze};
     const SbEventType up[] = {kSbEventTypeFocus, kSbEventTypeReveal, kSbEventTypeUnfreeze};
@@ -1579,14 +1617,20 @@ void matte_cobalt_visibility(bool visible, bool suspended) {
         ev.timestamp = now_mono_us();
         g_cobalt_event_handle(&ev);
     }
-    if (state == 0 && g_resume_on_reveal && g_resume_event == kSbEventIdInvalid) {
-        g_resume_tries = 12;
-        g_resume_event = SbEventSchedule(resume_after_reveal, nullptr, 250000);
+    if (state == 0 && g_restore != Restore::kNothing && g_restore_event == kSbEventIdInvalid) {
+        // 15 s for a paused one: the page may have to load it again first.
+        const bool pause = g_restore == Restore::kPause;
+        g_restore_tries = pause ? 750 : 12;
+        g_restore_playing = g_restore_waiting = 0;
+        g_pause_sent = false;
+        g_restore_event = pause ? SbEventSchedule(restore_pause, nullptr, kPausePollUs)
+                                : SbEventSchedule(restore_play, nullptr, 250000);
     }
 }
 
 void matte_cobalt_link(const char* uri) {
     if (!g_cobalt_event_handle || !uri) return;
+    cancel_restore();  // another page: its video is not the one covered
     interactive_ui();
     SbEvent ev{};
     ev.type = kSbEventTypeLink;
@@ -1620,6 +1664,13 @@ void matte_cobalt_send_key(int sb_key) {
             return;
         }
     }
+    // The viewer decides now. The arrows only move, or seek in a paused video.
+    if (sb_key != kSbKeyLeft && sb_key != kSbKeyRight && sb_key != kSbKeyUp &&
+        sb_key != kSbKeyDown && g_restore == Restore::kPause) cancel_restore();
+    send_key(sb_key);
+}
+
+static void send_key(int sb_key) {
     if (!g_cobalt_event_handle || !SbWindowIsValid(g_active_window)) return;
     interactive_ui();
     for (SbInputEventType t : {kSbInputEventTypePress, kSbInputEventTypeUnpress}) {
@@ -1658,7 +1709,7 @@ void matte_cobalt_on_vsync(void) {
 }
 
 void matte_cobalt_stop(void) {
-    cancel_resume_on_reveal();
+    cancel_restore();
     matte_cobalt_visibility(false, true);
     if (g_cobalt_event_handle) {
         SbEvent ev{};
