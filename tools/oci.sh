@@ -1,4 +1,5 @@
 #!/bin/sh
+# oci.sh [matte checkout] [output]: ../tvos and dist/oci if not given.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -6,7 +7,7 @@ matte=${1:-../tvos}
 out=${2:-dist/oci}
 matte=$(cd "$matte" && pwd)
 
-sh tools/payload.sh
+sh tools/payload.sh "$matte/output/intel/target" "$matte"
 
 mkdir -p dist/keys
 if [ ! -f dist/keys/key.pem ]; then
