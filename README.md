@@ -163,6 +163,8 @@ For the media test, run `tools/fixtures.sh` on a host with FFmpeg, then
 container setup. Evergreen demuxes the generated VP9 and AAC tracks.
 Add `--cover` to open another app over the playing video instead of
 suspending: Matte ends the stream, and Cobalt must resume where it was.
+`--cover=paused` does the same with a paused video, which must stay paused,
+and `--cover=left-paused` with a page that doesn't play it on return.
 To exercise Pi 3 selection with the same executable, run
 `MATTE_BOARD=rpi3 MESA_GLES_VERSION_OVERRIDE=2.0 python3 tools/smoke.py target/debug/matte-cobalt --media`.
 This uses a fragmented MP4 with H.264. Verify that FFmpeg decodes the

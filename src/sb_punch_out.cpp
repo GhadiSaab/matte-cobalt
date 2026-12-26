@@ -320,6 +320,8 @@ SbPlayerPrivate* g_current = nullptr;
 // A close can be acknowledged after the next player has been created.
 int g_retired_ends = 0;
 std::atomic<uint32_t> g_streams{0};
+// Matte's player stays paused while the page plays (matte_cobalt_player_hold).
+std::atomic<bool> g_held{false};
 
 void stream_call(int op, int vfd = -1, int afd = -1, int64_t offset_ms = 0,
                  uint32_t stream = 0) {
@@ -410,7 +412,7 @@ void open_stream(SbPlayerPrivate* p) {
     stream_call(MATTE_STREAM_OPEN, vfd, afd, offset_ms, p->stream);
     if (p->has_video && g_matte_bounds)
         g_matte_bounds(g_matte_stream_ud,p->x,p->y,p->render_width,p->render_height);
-    if (p->rate > 0) stream_call(MATTE_STREAM_PLAY);
+    if (p->rate > 0 && !g_held) stream_call(MATTE_STREAM_PLAY);
     p->pos_us = 0;
     p->pos_at = Clock::now();
     p->local_pos = p->seek_to > p->base_us ? p->seek_to - p->base_us : 0;
@@ -919,7 +921,7 @@ bool SbPlayerSetPlaybackRate(SbPlayer player, double rate) {
     }
     player->rate = rate;
     local_clock(player, at);
-    if (player->opened && (player->vw || player->aw) && was != (rate > 0)) {
+    if (player->opened && (player->vw || player->aw) && was != (rate > 0) && !(g_held && rate > 0)) {
         stream_call(rate > 0 ? MATTE_STREAM_PLAY : MATTE_STREAM_PAUSE);
     }
     return true;
@@ -966,6 +968,35 @@ int matte_cobalt_player_state() {
     std::lock_guard<std::recursive_mutex> lk(p->mu);
     if (p->rate > 0.0) return 2;
     return p->opened ? 3 : 1;
+}
+
+// Matte's player has the new stream open, on its first picture.
+bool matte_cobalt_player_opened() {
+    std::lock_guard<std::mutex> g(g_current_mu);
+    SbPlayerPrivate* p = g_current;
+    if (!p) return false;
+    std::lock_guard<std::recursive_mutex> lk(p->mu);
+    return p->opened && p->pos_known;
+}
+
+// Hold the picture and the sound of whatever the page plays, or let go.
+void matte_cobalt_player_hold(bool held) {
+    std::lock_guard<std::mutex> g(g_current_mu);
+    if (g_held == held) return;
+    g_held = held;
+    SbPlayerPrivate* p = g_current;
+    if (held || !p) return;
+    std::lock_guard<std::recursive_mutex> lk(p->mu);
+    if (p->opened && (p->vw || p->aw) && p->rate > 0) stream_call(MATTE_STREAM_PLAY);
+}
+
+// Someone paused it. The rate is also 0 while a video loads or seeks.
+bool matte_cobalt_player_paused() {
+    std::lock_guard<std::mutex> g(g_current_mu);
+    SbPlayerPrivate* p = g_current;
+    if (!p) return false;
+    std::lock_guard<std::recursive_mutex> lk(p->mu);
+    return p->presenting && p->rate == 0.0;
 }
 
 }  // extern "C"

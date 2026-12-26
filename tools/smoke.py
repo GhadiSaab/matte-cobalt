@@ -21,7 +21,11 @@ no_gpu = '--no-gpu' in sys.argv
 term = '--term' in sys.argv
 notifications = []
 quit_requested = threading.Event()
-cover = '--cover' in sys.argv  # another app over a playing video
+# Another app over a playing video, or over a paused one, which the page plays
+# on return or leaves paused.
+cover_left = '--cover=left-paused' in sys.argv
+cover_paused = cover_left or '--cover=paused' in sys.argv
+cover = cover_paused or '--cover' in sys.argv
 media = cover or '--media' in sys.argv
 ended = threading.Event()
 streaming = threading.Event()
@@ -43,6 +47,9 @@ if media:
 ready = threading.Event()
 reentered = threading.Event()
 failed = threading.Event()
+video_events = []
+stream_calls = []
+returned = threading.Event()
 
 
 class Page(http.server.BaseHTTPRequestHandler):
@@ -62,6 +69,10 @@ class Page(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+            return
+        if self.path in ('/pause', '/play'):
+            video_events.append(self.path[1:])
+            self.end_headers()
             return
         if self.path == '/failed':
             failed.set()
@@ -89,6 +100,7 @@ class Page(http.server.BaseHTTPRequestHandler):
           if (e.keyCode === 27) search.blur();
         });
         document.addEventListener('keyup', function(e) {
+          if (e.keyCode === 19 || e.keyCode === 250) return;  // the host's own
           keyLog.push(e.keyCode + (document.activeElement === search ? 'in' : 'out'));
           if (keyLog.join(',') === '39out,13in,27out,13in') {
             var report = new XMLHttpRequest();
@@ -98,6 +110,8 @@ class Page(http.server.BaseHTTPRequestHandler):
         });"""
         if media:
             script += b'var pi3 = true;' if pi3 else b'var pi3 = false;'
+            script += b'var coverPaused = %s, coverLeft = %s;' % (
+                b'true' if cover_paused else b'false', b'true' if cover_left else b'false')
             script += Path(__file__).with_name('fixture.js').read_bytes()
         data = script if js else page
         self.send_header("Content-Type", "application/javascript" if js else "text/html")
@@ -166,6 +180,8 @@ def serve(name, sock):
                 faults.remove(method)
                 send(sock, error="org.matte.ui.v1.Busy", parameters={})
                 continue
+            if method.startswith('Stream') or method == 'OpenStream':
+                stream_calls.append(method)
             if method == 'CloseStream':
                 end_stream(True)
             elif method == 'OpenStream':
@@ -177,6 +193,10 @@ def serve(name, sock):
                         tracks.setdefault(key, []).append(track)
                         threading.Thread(target=drain, args=(pipes[args[key]], track), daemon=True).start()
                 pipes = []
+                if cover_paused and returned.is_set():
+                    # Open, on its first picture.
+                    send(streams['player'], parameters=dict(kind='progress', url='stream', position_ms=0,
+                                                            duration_ms=0, paused=True), continues=True)
             elif method == 'StreamBounds':
                 positions.append(args)
             elif method == 'GetRenderNode':
@@ -295,6 +315,8 @@ with tempfile.TemporaryDirectory() as root:
                 if cover:
                     # As Matte does: the stream first, "finished".
                     opens = len(tracks['video_fd'])
+                    if cover_paused:
+                        assert video_events[-1] == 'pause', 'the video was not paused'
                     end_stream(True)
                     event('ui', 'visible', visible=False)
                 else:
@@ -304,12 +326,18 @@ with tempfile.TemporaryDirectory() as root:
                 event('ui', 'resize', width=1280, height=720)
                 if cover:
                     assert not ended.is_set(), 'the covered video ended'
+                    stream_calls.clear()
+                    returned.set()
                     event('ui', 'visible', visible=True)
                 else:
                     event('lifecycle', 'resume')
             if cover and i == 170:
                 assert not ended.is_set(), 'the video ended on return'
                 assert len(tracks['video_fd']) > opens, 'no new stream on return'
+            if cover_paused and i == 218:
+                # The page or the host played it, and the host paused it.
+                assert video_events[-2:] == ['play', 'pause'], video_events
+                assert 'StreamPlay' not in stream_calls, 'it moved on return'
             if i == 190:
                 event('ui', 'resize', width=3840, height=2160)
             if pace and i == 285:
