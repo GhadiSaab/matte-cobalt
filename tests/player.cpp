@@ -1,4 +1,10 @@
 #include "matte_cobalt_bridge.h"
+#include "starboard/system.h"
+#include "starboard/key.h"
+#include "starboard/socket.h"
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include "starboard/event.h"
 #include "starboard/player.h"
 #include "starboard/storage.h"
@@ -37,6 +43,44 @@ int main(int argc, char**) {
     matte_cobalt_video_ratio(2);
     matte_cobalt_link("https://www.youtube.com/tv");
     SbWindowDestroy(window);
+
+    // A page that can't load, between two tries: there is no error to answer.
+    // Back goes to the page once a server was reached...
+    auto cant_load = [] {
+        return SbSystemRaisePlatformError(kSbSystemPlatformErrorTypeConnectionError,
+            [](SbSystemPlatformErrorResponse, void*) {}, nullptr);
+    };
+    assert(cant_load());
+    matte_cobalt_send_key(kSbKeyReturn);
+    const int listener = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t len = sizeof at;
+    assert(bind(listener, reinterpret_cast<sockaddr*>(&at), len) == 0 && listen(listener, 1) == 0);
+    assert(getsockname(listener, reinterpret_cast<sockaddr*>(&at), &len) == 0);
+    auto client = SbSocketCreate(kSbSocketAddressTypeIpv4, kSbSocketProtocolTcp);
+    assert(!SbSocketIsConnected(client));
+    SbSocketAddress to{};
+    to.type = kSbSocketAddressTypeIpv4;
+    std::memcpy(to.address, &at.sin_addr, 4);
+    to.port = ntohs(at.sin_port);
+    SbSocketConnect(client, &to);
+    for (int i = 0; i < 100 && !SbSocketIsConnected(client); i++) usleep(1000);
+    assert(SbSocketIsConnected(client));
+    SbSocketDestroy(client);
+    close(listener);
+    matte_cobalt_send_key(kSbKeyEscape);
+    assert(!matte_cobalt_stop_requested());
+
+    // ...and leaves when the next try fails too, even though Evergreen hid the
+    // splash screen for its own.
+    assert(cant_load());
+    SbSystemHideSplashScreen();
+    matte_cobalt_send_key(kSbKeyReturn);
+    assert(!matte_cobalt_stop_requested());
+    matte_cobalt_send_key(kSbKeyEscape);
+    assert(matte_cobalt_stop_requested());
 
     // Force a short write to the replacement. The old bytes must survive.
     assert(!SbStorageIsValidRecord(SbStorageOpenRecord("../other")));
@@ -175,4 +219,17 @@ int main(int argc, char**) {
     close(video);
     assert(destroyed == 1);
     matte_cobalt_stop();
+
+    // A page that can't load: one answer for each error, by OK or Back.
+    static std::vector<SbSystemPlatformErrorResponse> answers;
+    auto fail = [] {
+        return SbSystemRaisePlatformError(kSbSystemPlatformErrorTypeConnectionError,
+            [](SbSystemPlatformErrorResponse r, void*) { answers.push_back(r); }, nullptr);
+    };
+    assert(fail() && !fail() && answers.empty());
+    matte_cobalt_send_key(kSbKeyReturn);
+    assert(answers.size() == 1 && answers.back() == kSbSystemPlatformErrorResponsePositive);
+    assert(fail());
+    matte_cobalt_send_key(kSbKeyEscape);
+    assert(answers.size() == 2 && answers.back() == kSbSystemPlatformErrorResponseNegative);
 }

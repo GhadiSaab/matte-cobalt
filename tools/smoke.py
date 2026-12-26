@@ -23,6 +23,7 @@ media = '--media' in sys.argv
 tracks = {}
 positions = []
 software = '--software' in sys.argv
+offline = '--offline' in sys.argv  # the real page, which --network none keeps away
 pi3 = os.environ.get('MATTE_BOARD') == 'rpi3'
 profile = os.environ.get('COBALT_UI', 'auto')
 if profile == 'auto':
@@ -211,7 +212,8 @@ with tempfile.TemporaryDirectory() as root:
         while not {'ui', 'lifecycle'}.issubset(streams):
             assert time.monotonic() < until and proc.poll() is None
             time.sleep(.01)
-        event('lifecycle', 'open', intent=dict(kind='uri', uri=f'http://127.0.0.1:{server.server_port}/'))
+        event('lifecycle', 'open', intent=dict(kind='uri',
+            uri='https://www.youtube.com/tv' if offline else f'http://127.0.0.1:{server.server_port}/'))
         time.sleep(.05)
         event('ui', 'resize', width=3840, height=2160)
         if no_gpu:
@@ -221,6 +223,21 @@ with tempfile.TemporaryDirectory() as root:
                 text="Cobalt needs GPU acceleration. Enable 3D graphics and try again.",
                 tone="warning", history=True)]
             print('No GPU: warning sent, clean exit')
+            sys.exit(0)
+        if offline:
+            until = time.monotonic() + 15
+            while not notifications:
+                assert time.monotonic() < until and proc.poll() is None, 'the viewer was not told'
+                time.sleep(.05)
+            time.sleep(3)  # it stays, and says it once
+            assert proc.poll() is None and not quit_requested.is_set()
+            assert [(n['tone'], n['history']) for n in notifications] == [('warning', True)]
+            # OK triggers a retry (clearing g_error into backoff); Back must still leave.
+            event('ui', 'action', action='ok')
+            time.sleep(0.1)
+            event('ui', 'action', action='back')
+            assert proc.wait(timeout=5) == 0 and quit_requested.is_set()
+            print('Offline: warning sent, Back leaves')
             sys.exit(0)
         assert ready.wait(20), 'no successful commit'
         before = 0

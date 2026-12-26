@@ -55,6 +55,11 @@ with `just run-qemu --gpu virgl` from the Matte checkout. If Matte cannot
 provide GPU access, Cobalt returns to Home and saves the warning in
 Notifications. The development build's CPU renderer is separate.
 
+### If Cobalt can't connect
+
+Without a network at launch, Cobalt shows a warning and tries again by itself
+once Matte has an address. OK tries at once and Back returns to Home.
+
 ## Playback
 
 Cobalt handles the application, downloads and demuxing. The punch-out player
@@ -132,6 +137,7 @@ python3 tools/smoke.py target/debug/matte-cobalt --no-gpu
 for profile in 720p 1080p native; do
     COBALT_UI=$profile python3 tools/smoke.py target/debug/matte-cobalt
 done
+python3 tools/smoke.py target/debug/matte-cobalt --offline
 ```
 
 The smoke test uses a local animation and simulated Matte sockets. It checks

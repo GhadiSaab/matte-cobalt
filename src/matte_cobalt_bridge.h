@@ -67,6 +67,7 @@ typedef struct CobaltConfig {
     CobaltDmabufCallback on_dmabuf;
     CobaltStreamCallback on_stream;  // NULL: the player decodes to textures
     void (*on_bounds)(void*, int, int, int, int);
+    void (*on_offline)(void);  // the page can't be loaded (any thread)
     void* user_data;
 } CobaltConfig;
 
