@@ -74,6 +74,10 @@ video and 160 MiB for higher bit depths. The pool grows on demand.
 Matte selects its available decoding path and displays the picture underneath
 the transparent UI. Use the matching Matte checkout with OpenStream,
 StreamBounds and progress events for positioned video and frame-drop counts.
+The TV's refresh rate follows a video that fills the screen (Shorts and
+previews don't count), as set in Settings: Cobalt works out its frame rate
+from the first two seconds and gives it with OpenStream. An older Matte
+plays it at the rate the TV is at.
 Older OpenStream shells can only show full-screen video. The player supports
 one stream, pause and normal speed: at any other speed the video plays on at
 1x, and a notification says so. Seeking replaces the stream. Protected

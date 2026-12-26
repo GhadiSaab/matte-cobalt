@@ -41,6 +41,8 @@ type CobaltStreamCallback = extern "C" fn(
     audio_fd: c_int,
     audio_offset_ms: i64,
     stream: u32,
+    rate_num: u32,
+    rate_den: u32,
 );
 
 const MATTE_STREAM_OPEN: c_int = 0;
@@ -56,6 +58,8 @@ enum StreamCmd {
         audio: Option<OwnedFd>,
         audio_offset_ms: i64,
         stream: u32,
+        /// For the TV's refresh rate to follow it.
+        frame_rate: Option<(u32, u32)>,
     },
     Play,
     Pause,
@@ -233,6 +237,8 @@ extern "C" fn on_cobalt_stream(
     audio_fd: c_int,
     audio_offset_ms: i64,
     stream: u32,
+    rate_num: u32,
+    rate_den: u32,
 ) {
     let fb = unsafe { &*(user_data as *const Mutex<FrameBuf>) };
     // The read ends are ours from here on.
@@ -243,6 +249,7 @@ extern "C" fn on_cobalt_stream(
             audio: owned(audio_fd),
             audio_offset_ms,
             stream,
+            frame_rate: (rate_den > 0).then_some((rate_num, rate_den)),
         },
         MATTE_STREAM_PLAY => StreamCmd::Play,
         MATTE_STREAM_PAUSE => StreamCmd::Pause,
@@ -327,12 +334,14 @@ fn run_stream(app: &App, cmd: StreamCmd) {
             audio,
             audio_offset_ms,
             stream,
+            frame_rate,
         } => {
-            let r = app.open_stream(
-                video.as_ref().map(|f| f.as_fd()),
-                audio.as_ref().map(|f| f.as_fd()),
-                audio_offset_ms,
-            );
+            let video = video.as_ref().map(|f| f.as_fd());
+            let audio = audio.as_ref().map(|f| f.as_fd());
+            let r = match (video, frame_rate) {
+                (Some(v), Some(rate)) => app.open_stream_at(v, audio, audio_offset_ms, rate),
+                _ => app.open_stream(video, audio, audio_offset_ms),
+            };
             if let Err(e) = &r {
                 let error = format!("Matte's player: {e:?}").replace('\0', " ");
                 let error = CString::new(error).unwrap();
