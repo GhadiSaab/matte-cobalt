@@ -70,6 +70,9 @@ typedef struct CobaltConfig {
     void* user_data;
 } CobaltConfig;
 
+// Call `stop` (on a thread of its own) at every SIGTERM or SIGINT. As a
+// container's PID 1, the kernel drops those signals unless they are handled.
+bool matte_cobalt_catch_term(void (*stop)(void));
 bool matte_cobalt_start(const CobaltConfig* cfg);
 uint64_t matte_cobalt_dispatch(void);
 void matte_cobalt_visibility(bool visible, bool suspended);

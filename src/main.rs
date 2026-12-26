@@ -2,6 +2,7 @@ mod render;
 use matte_sdk::{App, Event, Intent, Rect, Waker};
 use std::ffi::{c_char, c_int, c_void, CString};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -82,6 +83,7 @@ struct CobaltConfig {
 }
 
 extern "C" {
+    fn matte_cobalt_catch_term(stop: extern "C" fn()) -> bool;
     fn matte_cobalt_start(cfg: *const CobaltConfig) -> bool;
     fn matte_cobalt_dispatch() -> u64;
     fn matte_cobalt_visibility(visible: bool, suspended: bool);
@@ -109,6 +111,13 @@ extern "C" fn wake() {
     if let Some(w) = WAKER.get() {
         w.wake();
     }
+}
+
+/// SIGTERM or SIGINT came: leave as if Matte had said Stop.
+static TERM: AtomicBool = AtomicBool::new(false);
+extern "C" fn terminate() {
+    TERM.store(true, Ordering::Release);
+    wake();
 }
 
 struct PendingDmabuf {
@@ -406,10 +415,17 @@ fn launch_error(app: &App, message: &str, detail: impl std::fmt::Debug) {
 }
 
 fn main() {
+    if !unsafe { matte_cobalt_catch_term(terminate) } {
+        eprintln!("[matte-cobalt] can't handle SIGTERM");
+    }
     let app = App::connect().expect("failed to connect to Matte system APIs");
+    let _ = WAKER.set(app.waker());
 
     let mut initial_url = String::from(TV_URL);
     let (w, h) = loop {
+        if TERM.load(Ordering::Acquire) {
+            return;
+        }
         match app.next_event() {
             Some(Event::Resize(w, h)) if w > 0 && h > 0 => break (w, h),
             Some(Event::Open(Intent::Launch)) => {}
@@ -484,7 +500,6 @@ fn main() {
         None
     };
 
-    let _ = WAKER.set(app.waker());
     let frame_buf = FRAMES.get_or_init(|| {
         Mutex::new(FrameBuf {
             attached: [false; 3],
@@ -546,6 +561,9 @@ fn main() {
     let (mut free, mut frame_due) = (true, true);
 
     'run: loop {
+        if TERM.load(Ordering::Acquire) {
+            break;
+        }
         if unsafe { matte_cobalt_stop_requested() } {
             let _ = app.request_quit();
             break;
