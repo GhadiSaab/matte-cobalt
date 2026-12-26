@@ -285,6 +285,7 @@ struct SbPlayerPrivate {
     bool presenting = false;
     bool video_eos = false, audio_eos = false;
     int vsamples = 0, asamples = 0;
+    int64_t last_pts = 0;  // the latest sample of this stream
     int frames = 0;
     int dropped = 0, dropped_before_seek = 0;
     int x = 0, y = 0, render_width = 0, render_height = 0;
@@ -448,6 +449,15 @@ void local_clock(SbPlayerPrivate* p, int64_t now) {
     p->local_running = p->presenting && p->rate > 0;
 }
 
+// Matte also says "finished" when it stops a stream for another reason, like
+// an app opened over Cobalt. It is the end only if Cobalt sent its last sample
+// and the clock got there: the last samples go out seconds before they show.
+bool played_out(SbPlayerPrivate* p) {
+    constexpr int64_t kSlackUs = 2000000;  // progress comes now and then
+    return (!p->has_video || p->video_eos) && (!p->has_audio || p->audio_eos) &&
+           media_time(p) >= p->last_pts - kSlackUs;
+}
+
 void maybe_present(SbPlayerPrivate* p, int ticket) {
     if (p->failed || p->presenting || !p->opened) return;
     bool v = !p->has_video || p->video_eos || p->vsamples >= kPrerollSamples;
@@ -504,14 +514,16 @@ void matte_cobalt_stream_event(int kind, int64_t position_ms, bool paused, bool 
     if (!p->opened) return;
     p->opened = false;
     if (!p->vw && !p->aw) return;
-    p->pos_us = position_ms * 1000;
+    // Before the clock stops: it counts the time since the last progress.
+    const bool at_end = finished && played_out(p);
+    if (position_ms > 0 || !p->pos_known) p->pos_us = position_ms * 1000;
     p->pos_known = p->pos_paused = true;
     if (error && error[0]) {
         std::fprintf(stderr, "[punch-out] Matte's player: %s\n", error);
         if (p->error_cb) p->error_cb(p, p->context, kSbPlayerErrorDecode, error);
         return;
     }
-    if (finished && p->player_status_cb) {
+    if (at_end && p->player_status_cb) {
         p->player_status_cb(p, p->context, kSbPlayerStateEndOfStream, p->ticket);
     }
 }
@@ -716,6 +728,7 @@ void SbPlayerSeek(SbPlayer player, int64_t seek_to_timestamp, int ticket) {
     player->sizes.clear();
     player->seek_to = seek_to_timestamp;
     player->last_time = seek_to_timestamp;
+    player->last_pts = seek_to_timestamp;
     if (player->player_status_cb) {
         player->player_status_cb(player, player->context, kSbPlayerStatePrerolling, ticket);
     }
@@ -741,6 +754,7 @@ void SbPlayerWriteSamples(SbPlayer player, SbMediaType type, const SbPlayerSampl
         if (!p->failed && s.buffer && s.buffer_size > 0) {
             auto* data = static_cast<const uint8_t*>(s.buffer);
             std::vector<uint8_t> item;
+            p->last_pts = std::max(p->last_pts, s.timestamp);
             if (type == kSbMediaTypeVideo) {
                 if (!p->have_v0) {
                     p->have_v0 = true;
@@ -910,5 +924,15 @@ SbPlayerOutputMode SbPlayerGetPreferredOutputMode(const SbPlayerCreationParam*) 
 SbDecodeTarget SbPlayerGetCurrentFrame(SbPlayer) { return kSbDecodeTargetInvalid; }
 bool SbDecodeTargetGetInfo(SbDecodeTarget, SbDecodeTargetInfo*) { return false; }
 void SbDecodeTargetRelease(SbDecodeTarget) {}
+
+// 0: no player, 1: paused with no open stream, 2: playing, 3: paused with stream.
+int matte_cobalt_player_state() {
+    std::lock_guard<std::mutex> g(g_current_mu);
+    SbPlayerPrivate* p = g_current;
+    if (!p) return 0;
+    std::lock_guard<std::recursive_mutex> lk(p->mu);
+    if (p->rate > 0.0) return 2;
+    return p->opened ? 3 : 1;
+}
 
 }  // extern "C"

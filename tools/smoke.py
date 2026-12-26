@@ -19,7 +19,10 @@ import time
 no_gpu = '--no-gpu' in sys.argv
 notifications = []
 quit_requested = threading.Event()
-media = '--media' in sys.argv
+cover = '--cover' in sys.argv  # another app over a playing video
+media = cover or '--media' in sys.argv
+ended = threading.Event()
+streaming = threading.Event()
 tracks = {}
 positions = []
 software = '--software' in sys.argv
@@ -41,6 +44,10 @@ class Page(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         if self.path == '/reentered':
             reentered.set()
+            self.end_headers()
+            return
+        if self.path == '/ended':
+            ended.set()
             self.end_headers()
             return
         if media and self.path in ('/video.webm', '/video.mp4', '/audio.mp4'):
@@ -98,6 +105,14 @@ def event(name, kind, **kwargs):
     send(streams[name], parameters=dict(event=dict(kind=kind, **kwargs)), continues=True)
 
 
+def end_stream(finished):
+    # Matte says so once for each stream it opened, whoever ended it.
+    if streaming.is_set():
+        streaming.clear()
+        send(streams['player'], parameters=dict(kind='ended', url='stream', position_ms=0,
+                                                duration_ms=0, finished=finished), continues=True)
+
+
 def drain(fd, track):
     with os.fdopen(fd, 'rb') as pipe:
         while chunk := pipe.read(8192):
@@ -141,7 +156,11 @@ def serve(name, sock):
                 faults.remove(method)
                 send(sock, error="org.matte.ui.v1.Busy", parameters={})
                 continue
-            if method == 'OpenStream':
+            if method == 'CloseStream':
+                end_stream(True)
+            elif method == 'OpenStream':
+                end_stream(False)  # replaced
+                streaming.set()
                 for key in ('audio_fd', 'video_fd'):
                     if args.get(key) is not None:
                         track = bytearray()
@@ -242,11 +261,24 @@ with tempfile.TemporaryDirectory() as root:
                       f'{(before-count)/(end-start):.1f} commits/s, '
                       f'{100*(consumed-cpu)/(end-start):.1f}% of one core, '
                       f'{pss:.1f} MiB PSS', flush=True)
-                event('lifecycle', 'suspend')
+                if cover:
+                    # As Matte does: the stream first, "finished".
+                    opens = len(tracks['video_fd'])
+                    end_stream(True)
+                    event('ui', 'visible', visible=False)
+                else:
+                    event('lifecycle', 'suspend')
             if i == 130:
                 assert len(commits) <= before + 3, 'continued drawing while suspended'
                 event('ui', 'resize', width=1280, height=720)
-                event('lifecycle', 'resume')
+                if cover:
+                    assert not ended.is_set(), 'the covered video ended'
+                    event('ui', 'visible', visible=True)
+                else:
+                    event('lifecycle', 'resume')
+            if cover and i == 170:
+                assert not ended.is_set(), 'the video ended on return'
+                assert len(tracks['video_fd']) > opens, 'no new stream on return'
             if i == 190:
                 event('ui', 'resize', width=3840, height=2160)
             if pace and i == 285:
