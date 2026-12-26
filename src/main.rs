@@ -40,6 +40,7 @@ type CobaltStreamCallback = extern "C" fn(
     video_fd: c_int,
     audio_fd: c_int,
     audio_offset_ms: i64,
+    stream: u32,
 );
 
 const MATTE_STREAM_OPEN: c_int = 0;
@@ -54,6 +55,7 @@ enum StreamCmd {
         video: Option<OwnedFd>,
         audio: Option<OwnedFd>,
         audio_offset_ms: i64,
+        stream: u32,
     },
     Play,
     Pause,
@@ -103,6 +105,7 @@ extern "C" {
         dropped: i64,
         error: *const c_char,
     );
+    fn matte_cobalt_stream_refused(stream: u32, error: *const c_char);
 }
 
 // Evergreen and the pipe writers may call back from worker threads until process exit.
@@ -228,6 +231,7 @@ extern "C" fn on_cobalt_stream(
     video_fd: c_int,
     audio_fd: c_int,
     audio_offset_ms: i64,
+    stream: u32,
 ) {
     let fb = unsafe { &*(user_data as *const Mutex<FrameBuf>) };
     // The read ends are ours from here on.
@@ -237,6 +241,7 @@ extern "C" fn on_cobalt_stream(
             video: owned(video_fd),
             audio: owned(audio_fd),
             audio_offset_ms,
+            stream,
         },
         MATTE_STREAM_PLAY => StreamCmd::Play,
         MATTE_STREAM_PAUSE => StreamCmd::Pause,
@@ -314,31 +319,26 @@ fn apply_bounds(app: &App, fb: &Mutex<FrameBuf>) {
     }
 }
 
-fn stream_ended(error: Option<&str>) {
-    let error = error.map(|e| CString::new(e.replace('\0', " ")).unwrap());
-    unsafe {
-        matte_cobalt_stream_event(
-            MATTE_STREAM_EVENT_ENDED,
-            0,
-            false,
-            false,
-            -1,
-            error.as_ref().map_or(std::ptr::null(), |e| e.as_ptr()),
-        )
-    };
-}
-
 fn run_stream(app: &App, cmd: StreamCmd) {
     let r = match cmd {
         StreamCmd::Open {
             video,
             audio,
             audio_offset_ms,
-        } => app.open_stream(
-            video.as_ref().map(|f| f.as_fd()),
-            audio.as_ref().map(|f| f.as_fd()),
-            audio_offset_ms,
-        ),
+            stream,
+        } => {
+            let r = app.open_stream(
+                video.as_ref().map(|f| f.as_fd()),
+                audio.as_ref().map(|f| f.as_fd()),
+                audio_offset_ms,
+            );
+            if let Err(e) = &r {
+                let error = format!("Matte's player: {e:?}").replace('\0', " ");
+                let error = CString::new(error).unwrap();
+                unsafe { matte_cobalt_stream_refused(stream, error.as_ptr()) };
+            }
+            r
+        }
         StreamCmd::Play => {
             eprintln!("[matte-cobalt] stream: play");
             app.stream_play()
@@ -353,8 +353,9 @@ fn run_stream(app: &App, cmd: StreamCmd) {
         }
     };
     if let Err(e) = r {
+        // Only Matte's own events say that a stream ended: one it couldn't
+        // play, hold or close is still there.
         eprintln!("[matte-cobalt] stream: {e:?}");
-        stream_ended(Some(&format!("Matte's player: {e:?}")));
     }
 }
 

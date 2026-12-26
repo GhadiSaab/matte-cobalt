@@ -173,6 +173,7 @@ extern "C" {
 
 // Only the punch-out player (sb_punch_out.cpp) hands its stream to Matte.
 void matte_cobalt_stream_event(int, int64_t, bool, bool, int64_t, const char*) {}
+void matte_cobalt_stream_refused(uint32_t, const char*) {}
 
 SbMediaSupportType SbMediaCanPlayMimeAndKeySystem(const char* mime, const char* key_system) {
     if (key_system && key_system[0] != '\0') return kSbMediaSupportTypeNotSupported;

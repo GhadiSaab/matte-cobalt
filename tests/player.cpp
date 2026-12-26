@@ -29,6 +29,71 @@ static int bytes_freed, errors, destroyed, opens, video = -1;
 static int bounds_width;
 static int term_pipe[2];
 
+// Matte may refuse a stream. That is never the end of another one.
+static void refused_streams(SbPlayerCreationParam param) {
+    static int failed, closes;
+    static uint32_t last;
+    const auto before = g_matte_stream_cb;
+    g_matte_stream_cb = [](void*, int op, int v, int, int64_t, uint32_t stream) {
+        if (op == MATTE_STREAM_OPEN) {
+            close(v);
+            last = stream;
+        }
+        closes += op == MATTE_STREAM_CLOSE;
+    };
+    auto create = [&] {
+        auto player = SbPlayerCreate(kSbWindowInvalid, &param, nullptr, nullptr, nullptr,
+            [](SbPlayer, void*, SbPlayerError, const char*) { ++failed; }, nullptr, nullptr);
+        assert(SbPlayerIsValid(player));
+        return player;
+    };
+    char sample[100]{};
+    auto open = [&](SbPlayer player, int ticket) {
+        SbPlayerSampleInfo s{};
+        s.buffer = sample;
+        s.buffer_size = sizeof sample;
+        SbPlayerSeek(player, 0, ticket);
+        SbPlayerWriteSamples(player, kSbMediaTypeVideo, &s, 1);
+        return last;
+    };
+    auto position = [](SbPlayer player) {
+        SbPlayerInfo info{};
+        SbPlayerGetInfo(player, &info);
+        return info.current_media_timestamp;
+    };
+    auto ended = [] { matte_cobalt_stream_event(MATTE_STREAM_EVENT_ENDED, 0, false, false, -1, nullptr); };
+    auto at = [](int64_t ms) { matte_cobalt_stream_event(MATTE_STREAM_EVENT_PROGRESS, ms, true, false, 0, nullptr); };
+
+    // A seek's stream is refused before the Ended of the one it replaces.
+    auto player = create();
+    open(player, 1);
+    matte_cobalt_stream_refused(open(player, 2), "refused");
+    assert(failed == 1 && closes == 1);
+    ended();
+    // The next one works, its events taken as its own.
+    auto refused = open(player, 3);
+    at(1000);
+    assert(position(player) == 1000000);
+
+    // One already replaced: its Ended won't come, only the first one's.
+    open(player, 4);
+    matte_cobalt_stream_refused(refused, "refused");
+    at(2000);
+    assert(position(player) == 2000000 && failed == 1);
+
+    // One of a player since gone: the next player gets its events at once.
+    refused = last;
+    SbPlayerDestroy(player);
+    player = create();
+    open(player, 1);
+    matte_cobalt_stream_refused(refused, "refused");
+    at(3000);
+    assert(position(player) == 3000000 && failed == 1);
+    SbPlayerDestroy(player);
+    ended();
+    g_matte_stream_cb = before;
+}
+
 int main(int argc, char**) {
     char dir[] = "/tmp/cobalt-test-XXXXXX";
     assert(mkdtemp(dir));
@@ -216,7 +281,7 @@ int main(int argc, char**) {
     assert(!supports("video/webm; codecs=avc1"));
     assert(SbMediaCanPlayMimeAndKeySystem("video/webm; codecs=\"vp9, opus\"", "") == kSbMediaSupportTypeNotSupported);
     assert(SbMediaCanPlayMimeAndKeySystem("audio/mp4; codecs=\"mp4a.40.2\"", "protected") == kSbMediaSupportTypeNotSupported);
-    g_matte_stream_cb = [](void*, int op, int v, int a, int64_t) {
+    g_matte_stream_cb = [](void*, int op, int v, int a, int64_t, uint32_t) {
         if (op == MATTE_STREAM_OPEN) {
             assert(a == -1 && v >= 0);
             video = v;
@@ -230,6 +295,7 @@ int main(int argc, char**) {
     param.video_stream_info.frame_width = 1280;
     param.video_stream_info.frame_height = 720;
     param.audio_stream_info.codec = kSbMediaAudioCodecNone;
+    refused_streams(param);
     auto player = SbPlayerCreate(kSbWindowInvalid, &param,
         [](SbPlayer, void*, const void*) { ++bytes_freed; }, nullptr,
         [](SbPlayer, void*, SbPlayerState s, int) { if (s == kSbPlayerStateDestroyed) ++destroyed; },

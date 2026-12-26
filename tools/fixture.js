@@ -29,3 +29,8 @@ media.addEventListener('sourceopen', function () {
     append('/audio.mp4', 'audio/mp4; codecs="mp4a.40.2"');
 });
 video.src = URL.createObjectURL(media);
+video.addEventListener('error', function () {
+    var report = new XMLHttpRequest();
+    report.open('GET', '/failed');
+    report.send();
+});
