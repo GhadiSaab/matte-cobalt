@@ -202,6 +202,11 @@ struct ScheduledEvent {
 static std::mutex& g_ev_mu = *new std::mutex;
 static void (*g_wake)() = nullptr;
 bool g_matte_pi3 = false;
+uint32_t g_matte_video_max_width = 3840;
+uint32_t g_matte_video_max_height = 2160;
+uint32_t g_matte_video_max_fps = 60;
+uint32_t g_matte_video_codecs =
+    MATTE_VIDEO_H264 | MATTE_VIDEO_VP9 | MATTE_VIDEO_VP9_HDR | MATTE_VIDEO_AV1 | MATTE_VIDEO_VP8;
 static std::atomic<float> g_video_ratio{1.0f};
 static std::deque<ScheduledEvent>& g_scheduled = *new std::deque<ScheduledEvent>;
 static std::atomic<SbEventId> g_next_ev_id{1};
@@ -1470,6 +1475,14 @@ bool matte_cobalt_start(const CobaltConfig* cfg) {
     g_win_width = cfg->width ? cfg->width : 1920;
     g_win_height = cfg->height ? cfg->height : 1080;
     g_matte_pi3 = cfg->pi3;
+    g_matte_video_max_width = cfg->video_max_width ? cfg->video_max_width : (cfg->pi3 ? 1920 : 3840);
+    g_matte_video_max_height = cfg->video_max_height ? cfg->video_max_height : (cfg->pi3 ? 1080 : 2160);
+    g_matte_video_max_fps = cfg->video_max_fps ? cfg->video_max_fps : (cfg->pi3 ? 30 : 60);
+    g_matte_video_codecs = cfg->video_codecs
+        ? cfg->video_codecs
+        : (cfg->pi3 ? MATTE_VIDEO_H264
+                    : (MATTE_VIDEO_H264 | MATTE_VIDEO_VP9 | MATTE_VIDEO_VP9_HDR |
+                       MATTE_VIDEO_AV1 | MATTE_VIDEO_VP8));
     interactive_ui();
     g_video_ratio = cfg->video_pixel_ratio;
     g_wake = cfg->wake;

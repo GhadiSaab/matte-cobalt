@@ -66,8 +66,13 @@ server never answers.
 
 Cobalt handles the application, downloads and demuxing. The punch-out player
 feeds clear video and AAC audio to Matte via IVF and ADTS pipes. Pi 3 uses
-H.264 up to 1080p30. Other boards accept VP9, AV1 and MP4 H.264 up to
-level 4.2 (1080p60 for AVC).
+H.264 up to 1080p30. Elsewhere the host queries Matte's `Decoders` API: boards
+with hardware VP9 or AV1 advertise up to 4K60 (and HDR where hardware supports
+it), while boards that decode VP9 in software (such as Raspberry Pi 5) cap at
+1440p60 8-bit SDR VP9 and omit software AV1 so YouTube selects VP9 instead of
+slower CPU-decoded AV1 or unsustainable 4K streams. Clear MP4 H.264 stays
+capped at level 4.2 (1080p60). Older shells without `Decoders` fall back to
+advertising VP9, AV1 and H.264 up to 4K60.
 On boards other than Pi 3, Evergreen can buffer up to 30 MiB of compressed
 video through 1080p. Above 1080p the budget rises to 100 MiB for 8-bit
 video and 160 MiB for higher bit depths. The pool grows on demand.
