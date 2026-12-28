@@ -179,11 +179,18 @@ static void starts_at_the_seek(SbPlayerCreationParam param) {
     g_matte_stream_cb = before;
 }
 
-int main(int argc, char**) {
+int main(int argc, char** argv) {
     char dir[] = "/tmp/cobalt-test-XXXXXX";
     assert(mkdtemp(dir));
     CobaltConfig config{};
-    config.pi3 = argc > 1;
+    const bool sw_vp9 = argc > 1 && std::strcmp(argv[1], "sw-vp9") == 0;
+    config.pi3 = argc > 1 && !sw_vp9;
+    if (sw_vp9) {
+        config.video_max_width = 2560;
+        config.video_max_height = 1440;
+        config.video_max_fps = 60;
+        config.video_codecs = MATTE_VIDEO_H264 | MATTE_VIDEO_VP9 | MATTE_VIDEO_VP8;
+    }
     config.lib_path = "target/test-engine.so";
     config.storage_dir = config.cache_dir = dir;
     config.url = "about:blank";
@@ -360,16 +367,35 @@ int main(int argc, char**) {
     auto supports = [](const char* mime) {
         return SbMediaCanPlayMimeAndKeySystem(mime, "") == kSbMediaSupportTypeProbably;
     };
-    assert(supports(R"(video/mp4; codecs="vp09.00.51.08, mp4a.40.2")") == !config.pi3);
-    assert(supports("video/mp4; codecs=av01.0.12M.08; width=3840; framerate=60") == !config.pi3);
+    const bool allow_vp9 = !config.pi3;
+    const bool allow_av1 = !config.pi3 && !sw_vp9;
+    const bool allow_4k = !config.pi3 && !sw_vp9;
+    const bool allow_vp9_hdr = !config.pi3 && !sw_vp9;
+    assert(supports(R"(video/mp4; codecs="vp09.00.51.08, mp4a.40.2")") == allow_vp9);
+    assert(supports(R"(video/webm; codecs="vp09.00.51.08"; width=2560; height=1440; framerate=60)") == allow_vp9);
+    assert(supports(R"(video/webm; codecs="vp9"; width=1440; height=2560; framerate=60)") == allow_vp9);
+    assert(supports(R"(video/webm; codecs="vp9"; width=2560; height=1440; eotf=bt709)") == allow_vp9);
+    assert(supports(R"(video/webm; codecs="vp9"; width=3840; height=2160; framerate=30)") == allow_4k);
+    assert(supports(R"(video/webm; codecs="vp9"; width=3840; height=2160; framerate=60)") == allow_4k);
+    assert(supports(R"(video/webm; codecs="vp9"; width=3840)") == allow_4k);
+    assert(supports(R"(video/webm; codecs="vp9"; height=2160)") == allow_4k);
+    assert(supports(R"(video/webm; codecs="vp09.02.51.10.01.09.16.09.00"; width=2560; height=1440; framerate=60)") == allow_vp9_hdr);
+    assert(supports(R"(video/webm; codecs="vp9"; width=2560; height=1440; eotf=smpte2084)") == allow_vp9_hdr);
+    assert(supports(R"(video/webm; codecs="vp9"; width=2560; height=1440; eotf=arib-std-b67)") == allow_vp9_hdr);
+    assert(!supports(R"(video/webm; codecs="vp9"; eotf=catavision)"));
+    assert(supports("video/mp4; codecs=av01.0.12M.08; width=3840; framerate=60") == allow_av1);
+    assert(supports("video/mp4; codecs=av01.0.05M.08; width=1920; height=1080; framerate=60") == allow_av1);
     assert(supports(R"(video/mp4; codecs="avc1.640028, mp4a.40.2"; width=1920; height=1080; framerate=29.97)"));
     assert(!supports("video/mp4; codecs=avc1.640028; width=3840"));
+    assert(!supports("video/mp4; codecs=avc1.64002A; width=2560; height=1440; framerate=60"));
     // YouTube asks for an impossible rate too: a yes to it makes YouTube hide
     // every format above 32 fps.
-    for (const char* codec : {"video/webm; codecs=\"vp9\"", "video/mp4; codecs=\"av01.0.05M.08\""}) {
+    for (auto [codec, allowed] : std::initializer_list<std::pair<const char*, bool>>{
+             {"video/webm; codecs=\"vp9\"", allow_vp9},
+             {"video/mp4; codecs=\"av01.0.05M.08\"", allow_av1}}) {
         std::string mime(codec);
-        assert(supports((mime + "; framerate=30").c_str()) == !config.pi3);
-        assert(supports((mime + "; width=1920; height=1080; framerate=60").c_str()) == !config.pi3);
+        assert(supports((mime + "; framerate=30").c_str()) == allowed);
+        assert(supports((mime + "; width=1920; height=1080; framerate=60").c_str()) == allowed);
         assert(!supports((mime + "; framerate=9999").c_str()));
     }
     assert(supports("video/mp4; codecs=avc1.64002A; framerate=60") == !config.pi3);
@@ -378,6 +404,14 @@ int main(int argc, char**) {
     assert(!supports("video/webm; codecs=avc1"));
     assert(SbMediaCanPlayMimeAndKeySystem("video/webm; codecs=\"vp9, opus\"", "") == kSbMediaSupportTypeNotSupported);
     assert(SbMediaCanPlayMimeAndKeySystem("audio/mp4; codecs=\"mp4a.40.2\"", "protected") == kSbMediaSupportTypeNotSupported);
+    if (sw_vp9) {
+        SbPlayerCreationParam av1_param{};
+        av1_param.output_mode = kSbPlayerOutputModePunchOut;
+        av1_param.video_stream_info.codec = kSbMediaVideoCodecAv1;
+        av1_param.audio_stream_info.codec = kSbMediaAudioCodecNone;
+        assert(!SbPlayerIsValid(SbPlayerCreate(kSbWindowInvalid, &av1_param, nullptr, nullptr,
+                                               nullptr, nullptr, nullptr, nullptr)));
+    }
     g_matte_stream_cb = [](void*, int op, int v, int a, int64_t, uint32_t) {
         if (op == MATTE_STREAM_OPEN) {
             assert(a == -1 && v >= 0);

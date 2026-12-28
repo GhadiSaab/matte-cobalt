@@ -45,6 +45,10 @@
 
 // Set by matte_cobalt_start (matte_starboard.cpp).
 extern bool g_matte_pi3;
+extern uint32_t g_matte_video_max_width;
+extern uint32_t g_matte_video_max_height;
+extern uint32_t g_matte_video_max_fps;
+extern uint32_t g_matte_video_codecs;
 extern CobaltStreamCallback g_matte_stream_cb;
 extern void* g_matte_stream_ud;
 extern void (*g_matte_bounds)(void*, int, int, int, int);
@@ -118,10 +122,10 @@ std::vector<uint8_t> adts_frame(const Adts& a, const uint8_t* data, int size) {
 const char* ivf_fourcc(SbMediaVideoCodec c) {
     if (g_matte_pi3) return c == kSbMediaVideoCodecH264 ? "H264" : nullptr;
     switch (c) {
-        case kSbMediaVideoCodecH264: return "H264";
-        case kSbMediaVideoCodecVp9: return "VP90";
-        case kSbMediaVideoCodecAv1: return "AV01";
-        case kSbMediaVideoCodecVp8: return "VP80";
+        case kSbMediaVideoCodecH264: return (g_matte_video_codecs & MATTE_VIDEO_H264) ? "H264" : nullptr;
+        case kSbMediaVideoCodecVp9: return (g_matte_video_codecs & MATTE_VIDEO_VP9) ? "VP90" : nullptr;
+        case kSbMediaVideoCodecAv1: return (g_matte_video_codecs & MATTE_VIDEO_AV1) ? "AV01" : nullptr;
+        case kSbMediaVideoCodecVp8: return (g_matte_video_codecs & MATTE_VIDEO_VP8) ? "VP80" : nullptr;
         default: return nullptr;
     }
 }
@@ -579,6 +583,43 @@ void matte_cobalt_stream_refused(uint32_t stream, const char* error) {
     if (p->error_cb) p->error_cb(p, p->context, kSbPlayerErrorDecode, error ? error : "");
 }
 
+static bool eq_ascii_ci(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') ca += 'a' - 'A';
+        if (cb >= 'A' && cb <= 'Z') cb += 'a' - 'A';
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+// Parse vp09.<profile>.<level>.<bitDepth>[.<chroma>.<primaries>.<transfer>...].
+// Returns true if the string requests 10/12-bit or HDR (profile != 0, bit depth > 8,
+// or PQ/HLG transfer characteristics 16/18).
+static bool vp09_is_hdr(std::string_view c) {
+    auto dot = c.find('.');
+    if (dot == std::string_view::npos) return false;
+    c.remove_prefix(dot + 1);
+    int field = 0;
+    while (!c.empty()) {
+        auto next = c.find('.');
+        auto tok = c.substr(0, next);
+        unsigned v = 0;
+        auto res = std::from_chars(tok.data(), tok.data() + tok.size(), v, 10);
+        if (res.ec == std::errc{} && res.ptr == tok.data() + tok.size()) {
+            if (field == 0 && v != 0) return true;            // profile != 0 (e.g. 02 = 10-bit)
+            if (field == 2 && v > 8) return true;             // bit depth > 8
+            if (field == 5 && (v == 16 || v == 18)) return true;  // PQ / HLG transfer
+        }
+        if (next == std::string_view::npos) break;
+        c.remove_prefix(next + 1);
+        ++field;
+    }
+    return false;
+}
+
 SbMediaSupportType SbMediaCanPlayMimeAndKeySystem(const char* mime, const char* key_system) {
     if (key_system && key_system[0] != '\0') return kSbMediaSupportTypeNotSupported;
     if (!mime) return kSbMediaSupportTypeNotSupported;
@@ -588,67 +629,135 @@ SbMediaSupportType SbMediaCanPlayMimeAndKeySystem(const char* mime, const char* 
         if (first == View::npos) return View{};
         return v.substr(first, v.find_last_not_of(" \t") - first + 1);
     };
+    auto unquote = [](View v) {
+        if (v.size() >= 2 && v.front() == '"' && v.back() == '"')
+            return v.substr(1, v.size() - 2);
+        return v;
+    };
+    auto parse_pos = [](View v, double& out) {
+        auto end = v.data() + v.size();
+        auto res = std::from_chars(v.data(), end, out);
+        return res.ec == std::errc{} && res.ptr == end && out > 0;
+    };
+
     View text(mime);
-    auto container = trim(text.substr(0,text.find(';')));
-    bool video = container == "video/mp4" || container == "video/webm";
+    auto container = trim(text.substr(0, text.find(';')));
+    const bool video = container == "video/mp4" || container == "video/webm";
     if (!video && container != "audio/mp4") return kSbMediaSupportTypeNotSupported;
-    if (video) {
-        const bool avc = g_matte_pi3 || text.find("avc1") != View::npos;
-        if (avc && container != "video/mp4") return kSbMediaSupportTypeNotSupported;
-        // Limit clear AVC to 1080p60, or 1080p30 on Pi 3. Every codec has a
-        // frame rate limit: YouTube asks for 9999 fps as well, and hides all
-        // formats above 32 fps from a device that says yes.
-        View params = text;
-        while (params.find(';') != View::npos) {
-            params.remove_prefix(params.find(';') + 1);
-            auto field = trim(params.substr(0, params.find(';')));
-            auto eq = field.find('=');
-            if (eq == View::npos) continue;
-            auto key = trim(field.substr(0, eq));
-            int limit = key == "framerate" ? (g_matte_pi3 ? 30 : 60) :
-                        !avc ? 0 : key == "width" ? 1920 : key == "height" ? 1080 : 0;
-            if (!limit) continue;
-            auto value = trim(field.substr(eq + 1));
-            if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
-                value = value.substr(1, value.size()-2);
-            double n;
-            auto end = value.data() + value.size();
-            auto result = std::from_chars(value.data(), end, n);
-            if (result.ec != std::errc{} || result.ptr != end || !(n > 0 && n <= limit))
+    if (container == "video/webm" &&
+        !(g_matte_video_codecs & (MATTE_VIDEO_VP9 | MATTE_VIDEO_AV1 | MATTE_VIDEO_VP8)))
+        return kSbMediaSupportTypeNotSupported;
+
+    bool has_w = false, has_h = false, has_fps = false, hdr_eotf = false;
+    double w = 0, h = 0, fps = 0;
+    bool has_codecs_param = false;
+    View codecs_val;
+
+    View params = text;
+    while (params.find(';') != View::npos) {
+        params.remove_prefix(params.find(';') + 1);
+        auto field = trim(params.substr(0, params.find(';')));
+        auto eq = field.find('=');
+        if (eq == View::npos) continue;
+        auto key = trim(field.substr(0, eq));
+        auto value = unquote(trim(field.substr(eq + 1)));
+        if (key == "codecs") {
+            has_codecs_param = true;
+            codecs_val = value;
+        } else if (video && key == "width") {
+            if (!parse_pos(value, w)) return kSbMediaSupportTypeNotSupported;
+            has_w = true;
+        } else if (video && key == "height") {
+            if (!parse_pos(value, h)) return kSbMediaSupportTypeNotSupported;
+            has_h = true;
+        } else if (video && key == "framerate") {
+            if (!parse_pos(value, fps)) return kSbMediaSupportTypeNotSupported;
+            has_fps = true;
+        } else if (video && eq_ascii_ci(key, "eotf")) {
+            if (eq_ascii_ci(value, "bt709") || eq_ascii_ci(value, "srgb")) {
+                // SDR transfer function
+            } else if (eq_ascii_ci(value, "smpte2084") || eq_ascii_ci(value, "arib-std-b67")) {
+                hdr_eotf = true;
+            } else {
                 return kSbMediaSupportTypeNotSupported;
+            }
         }
     }
-    auto start = text.find("codecs=");
-    if (start == View::npos) return kSbMediaSupportTypeMaybe;
-    text.remove_prefix(start+7);
-    text = trim(text.substr(0,text.find(';')));
-    if (text.size() >= 2 && text.front() == '"' && text.back() == '"')
-        text = text.substr(1,text.size()-2);
-    // Verify every advertised track, including mixed audio/video MIME types.
-    bool has_video = false;
-    for (;;) {
-        auto comma = text.find(',');
-        auto c = trim(text.substr(0,comma));
-        auto family = c.substr(0,c.find('.'));
-        if (video && container == "video/mp4" && family == "avc1") {
-            if (c != family) {
-                unsigned avc;
-                if (c.size() != 11) return kSbMediaSupportTypeNotSupported;
-                auto result = std::from_chars(c.data()+5, c.data()+11, avc, 16);
-                if (result.ec != std::errc{} || result.ptr != c.data()+11)
+
+    bool has_video = false, has_avc = false, has_vp9 = false, has_av1 = false;
+    if (has_codecs_param) {
+        View list = codecs_val;
+        for (;;) {
+            auto comma = list.find(',');
+            auto c = trim(list.substr(0, comma));
+            auto family = c.substr(0, c.find('.'));
+            if (video && container == "video/mp4" && family == "avc1" &&
+                (g_matte_video_codecs & MATTE_VIDEO_H264)) {
+                if (c != family) {
+                    unsigned avc;
+                    if (c.size() != 11) return kSbMediaSupportTypeNotSupported;
+                    auto result = std::from_chars(c.data() + 5, c.data() + 11, avc, 16);
+                    if (result.ec != std::errc{} || result.ptr != c.data() + 11)
+                        return kSbMediaSupportTypeNotSupported;
+                    unsigned profile = avc >> 16;
+                    if ((profile != 66 && profile != 77 && profile != 100) ||
+                        (avc & 255) > (g_matte_pi3 ? 41u : 42u))
+                        return kSbMediaSupportTypeNotSupported;
+                }
+                has_video = true;
+                has_avc = true;
+            } else if (video && (family == "vp09" || family == "vp9") &&
+                       (g_matte_video_codecs & MATTE_VIDEO_VP9)) {
+                if (family == "vp09" && vp09_is_hdr(c) &&
+                    !(g_matte_video_codecs & MATTE_VIDEO_VP9_HDR))
                     return kSbMediaSupportTypeNotSupported;
-                unsigned profile = avc >> 16;
-                if ((profile != 66 && profile != 77 && profile != 100) || (avc & 255) > (g_matte_pi3 ? 41u : 42u))
-                    return kSbMediaSupportTypeNotSupported;
+                has_video = true;
+                has_vp9 = true;
+            } else if (video && family == "av01" && (g_matte_video_codecs & MATTE_VIDEO_AV1)) {
+                has_video = true;
+                has_av1 = true;
+            } else if (c != "mp4a.40.2" && c != "mp4a.40.5" && c != "mp4a.40.29") {
+                return kSbMediaSupportTypeNotSupported;
             }
-            has_video = true;
-        } else if (video && !g_matte_pi3 && (family == "vp09" || family == "vp9" || family == "av01"))
-            has_video = true;
-        else if (c != "mp4a.40.2" && c != "mp4a.40.5" && c != "mp4a.40.29")
-            return kSbMediaSupportTypeNotSupported;
-        if (comma == View::npos) break;
-        text.remove_prefix(comma+1);
+            if (comma == View::npos) break;
+            list.remove_prefix(comma + 1);
+        }
     }
+
+    if (video) {
+        const bool avc = g_matte_pi3 || has_avc;
+        if (hdr_eotf) {
+            if (avc) return kSbMediaSupportTypeNotSupported;
+            if (has_vp9 && !(g_matte_video_codecs & MATTE_VIDEO_VP9_HDR))
+                return kSbMediaSupportTypeNotSupported;
+            if (!has_vp9 && !has_av1 &&
+                !(g_matte_video_codecs & (MATTE_VIDEO_VP9_HDR | MATTE_VIDEO_AV1)))
+                return kSbMediaSupportTypeNotSupported;
+        }
+        // Limit clear AVC to 1080p60 (1080p30 on Pi 3), and other codecs to
+        // the device's sustainable decode ceiling. Every codec enforces a
+        // frame rate limit: YouTube asks for 9999 fps as well, and hides all
+        // formats above 32 fps from a device that says yes.
+        uint32_t max_w = g_matte_video_max_width;
+        uint32_t max_h = g_matte_video_max_height;
+        uint32_t max_fps = g_matte_video_max_fps;
+        if (avc) {
+            max_w = std::min(max_w, 1920u);
+            max_h = std::min(max_h, 1080u);
+        }
+        if (g_matte_pi3) max_fps = std::min(max_fps, 30u);
+        if (has_fps && fps > max_fps) return kSbMediaSupportTypeNotSupported;
+        if (has_w && has_h) {
+            if (std::max(w, h) > max_w || std::min(w, h) > max_h)
+                return kSbMediaSupportTypeNotSupported;
+        } else if (has_w && w > max_w) {
+            return kSbMediaSupportTypeNotSupported;
+        } else if (has_h && h > max_h) {
+            return kSbMediaSupportTypeNotSupported;
+        }
+    }
+
+    if (!has_codecs_param) return kSbMediaSupportTypeMaybe;
     return has_video == video ? kSbMediaSupportTypeProbably : kSbMediaSupportTypeNotSupported;
 }
 

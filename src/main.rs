@@ -49,6 +49,273 @@ const MATTE_STREAM_PAUSE: c_int = 2;
 const MATTE_STREAM_CLOSE: c_int = 3;
 const MATTE_STREAM_EVENT_PROGRESS: c_int = 0;
 const MATTE_STREAM_EVENT_ENDED: c_int = 1;
+const MATTE_VIDEO_H264: u32 = 1 << 0;
+const MATTE_VIDEO_VP9: u32 = 1 << 1;
+const MATTE_VIDEO_VP9_HDR: u32 = 1 << 2;
+const MATTE_VIDEO_AV1: u32 = 1 << 3;
+const MATTE_VIDEO_VP8: u32 = 1 << 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VideoCaps {
+    max_width: u32,
+    max_height: u32,
+    max_fps: u32,
+    codecs: u32,
+}
+
+/// Choose advertised video capabilities from Matte's reported decoders
+/// (decision 0067). Hardware VP9/AV1 keeps full 4K60 and HDR; software-only
+/// VP9 (e.g. Raspberry Pi 5) caps at 1440p60 8-bit SDR and avoids software
+/// AV1 when VP9 is available.
+fn video_caps(pi3: bool, decoders: Option<&matte_sdk::player::Decoders>) -> VideoCaps {
+    if pi3 {
+        return VideoCaps {
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 30,
+            codecs: MATTE_VIDEO_H264,
+        };
+    }
+    let Some(decoders) = decoders else {
+        return VideoCaps {
+            max_width: 3840,
+            max_height: 2160,
+            max_fps: 60,
+            codecs: MATTE_VIDEO_H264
+                | MATTE_VIDEO_VP9
+                | MATTE_VIDEO_VP9_HDR
+                | MATTE_VIDEO_AV1
+                | MATTE_VIDEO_VP8,
+        };
+    };
+    let find = |name: &str| decoders.video.iter().find(|c| c.codec == name);
+    let has_hw = |name: &str| find(name).is_some_and(|c| !c.hardware.is_empty());
+    let has_any = |name: &str| find(name).is_some_and(|c| !c.hardware.is_empty() || c.software);
+
+    let vp9_hw = has_hw("vp9");
+    let av1_hw = has_hw("av1");
+    let allow_h264 = has_any("h264");
+    let allow_vp9 = has_any("vp9");
+    let allow_vp8 = has_any("vp8");
+    // Avoid software AV1 (dav1d) when VP9 is available: it is much slower on
+    // CPU and YouTube prefers AV1 over VP9 when both are advertised.
+    let allow_av1 = av1_hw || (!allow_vp9 && has_any("av1"));
+    // Only advertise 10-bit/HDR VP9 when hardware decodes VP9 profile 2 (or
+    // does not restrict profiles). Software 10-bit VP9 cannot sustain 1440p60
+    // on Pi 5 and Cobalt plays in SDR on Matte.
+    let allow_vp9_hdr = vp9_hw
+        && find("vp9").is_some_and(|c| {
+            c.hardware.iter().any(|h| {
+                h.profiles
+                    .as_ref()
+                    .is_none_or(|ps| ps.iter().any(|p| p == "2" || p.eq_ignore_ascii_case("profile2")))
+            })
+        });
+
+    let mut codecs = 0;
+    if allow_h264 {
+        codecs |= MATTE_VIDEO_H264;
+    }
+    if allow_vp9 {
+        codecs |= MATTE_VIDEO_VP9;
+    }
+    if allow_vp9_hdr {
+        codecs |= MATTE_VIDEO_VP9_HDR;
+    }
+    if allow_av1 {
+        codecs |= MATTE_VIDEO_AV1;
+    }
+    if allow_vp8 {
+        codecs |= MATTE_VIDEO_VP8;
+    }
+
+    let (max_width, max_height) = if vp9_hw || av1_hw {
+        let mut hw_w = 0u32;
+        let mut hw_h = 0u32;
+        let mut unbounded = false;
+        for name in ["vp9", "av1"] {
+            if let Some(c) = find(name) {
+                for h in &c.hardware {
+                    match (h.max_width, h.max_height) {
+                        (Some(w), Some(h)) if w > 0 && h > 0 => {
+                            hw_w = hw_w.max(w as u32);
+                            hw_h = hw_h.max(h as u32);
+                        }
+                        _ => unbounded = true,
+                    }
+                }
+            }
+        }
+        if unbounded || hw_w == 0 || hw_h == 0 {
+            (3840, 2160)
+        } else {
+            (hw_w.min(3840).max(1920), hw_h.min(2160).max(1080))
+        }
+    } else if allow_vp9 {
+        // Software VP9 on CPU (e.g. Raspberry Pi 5): 1440p60 sustains 0 drops;
+        // 4K30/4K60 exceeds CPU decode throughput.
+        (2560, 1440)
+    } else {
+        (1920, 1080)
+    };
+
+    VideoCaps {
+        max_width,
+        max_height,
+        max_fps: 60,
+        codecs,
+    }
+}
+
+#[cfg(test)]
+mod video_caps_tests {
+    use super::*;
+    use matte_sdk::player::{CodecDecoders, Decoders, HardwareDecoder};
+
+    fn sw(codec: &str) -> CodecDecoders {
+        CodecDecoders {
+            codec: codec.into(),
+            hardware: vec![],
+            software: true,
+        }
+    }
+
+    fn hw(codec: &str, profiles: Option<&[&str]>, max: Option<(i64, i64)>) -> CodecDecoders {
+        CodecDecoders {
+            codec: codec.into(),
+            hardware: vec![HardwareDecoder {
+                api: "VA-API".into(),
+                profiles: profiles.map(|ps| ps.iter().map(|s| (*s).into()).collect()),
+                max_width: max.map(|m| m.0),
+                max_height: max.map(|m| m.1),
+            }],
+            software: true,
+        }
+    }
+
+    #[test]
+    fn pi3_stays_at_1080p30_h264() {
+        let caps = video_caps(true, None);
+        assert_eq!(
+            caps,
+            VideoCaps {
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 30,
+                codecs: MATTE_VIDEO_H264,
+            }
+        );
+    }
+
+    #[test]
+    fn missing_decoders_falls_back_to_4k60_all_codecs() {
+        let caps = video_caps(false, None);
+        assert_eq!((caps.max_width, caps.max_height, caps.max_fps), (3840, 2160, 60));
+        assert_ne!(caps.codecs & MATTE_VIDEO_VP9, 0);
+        assert_ne!(caps.codecs & MATTE_VIDEO_VP9_HDR, 0);
+        assert_ne!(caps.codecs & MATTE_VIDEO_AV1, 0);
+        assert_ne!(caps.codecs & MATTE_VIDEO_H264, 0);
+    }
+
+    #[test]
+    fn rpi5_software_vp9_caps_at_1440p60_sdr_without_av1() {
+        let dec = Decoders {
+            video: vec![
+                CodecDecoders {
+                    codec: "hevc".into(),
+                    hardware: vec![HardwareDecoder {
+                        api: "V4L2 request".into(),
+                        profiles: None,
+                        max_width: Some(4096),
+                        max_height: Some(2176),
+                    }],
+                    software: false,
+                },
+                sw("h264"),
+                sw("vp9"),
+                sw("av1"),
+                sw("vp8"),
+            ],
+            audio: vec![],
+        };
+        let caps = video_caps(false, Some(&dec));
+        assert_eq!(
+            caps,
+            VideoCaps {
+                max_width: 2560,
+                max_height: 1440,
+                max_fps: 60,
+                codecs: MATTE_VIDEO_H264 | MATTE_VIDEO_VP9 | MATTE_VIDEO_VP8,
+            }
+        );
+    }
+
+    #[test]
+    fn hardware_vp9_and_av1_keep_4k60_hdr() {
+        let dec = Decoders {
+            video: vec![
+                hw("h264", None, Some((4096, 4096))),
+                hw("vp9", Some(&["0", "2"]), Some((4096, 4096))),
+                hw("av1", Some(&["main"]), Some((8192, 4320))),
+            ],
+            audio: vec![],
+        };
+        let caps = video_caps(false, Some(&dec));
+        assert_eq!((caps.max_width, caps.max_height, caps.max_fps), (3840, 2160, 60));
+        assert_ne!(caps.codecs & MATTE_VIDEO_VP9, 0);
+        assert_ne!(caps.codecs & MATTE_VIDEO_VP9_HDR, 0);
+        assert_ne!(caps.codecs & MATTE_VIDEO_AV1, 0);
+        assert_ne!(caps.codecs & MATTE_VIDEO_H264, 0);
+    }
+
+    #[test]
+    fn hardware_vp9_profile0_only_avoids_sw_av1_and_vp9_hdr() {
+        let dec = Decoders {
+            video: vec![
+                hw("h264", None, Some((4096, 4096))),
+                hw("vp9", Some(&["0"]), Some((4096, 4096))),
+                sw("av1"),
+            ],
+            audio: vec![],
+        };
+        let caps = video_caps(false, Some(&dec));
+        assert_eq!(
+            caps,
+            VideoCaps {
+                max_width: 3840,
+                max_height: 2160,
+                max_fps: 60,
+                codecs: MATTE_VIDEO_H264 | MATTE_VIDEO_VP9,
+            }
+        );
+    }
+
+    #[test]
+    fn disabled_software_vp9_falls_back_to_available_codecs() {
+        let dec = Decoders {
+            video: vec![
+                sw("h264"),
+                CodecDecoders {
+                    codec: "vp9".into(),
+                    hardware: vec![],
+                    software: false,
+                },
+                sw("av1"),
+            ],
+            audio: vec![],
+        };
+        let caps = video_caps(false, Some(&dec));
+        assert_eq!(
+            caps,
+            VideoCaps {
+                max_width: 1920,
+                max_height: 1080,
+                max_fps: 60,
+                codecs: MATTE_VIDEO_H264 | MATTE_VIDEO_AV1,
+            }
+        );
+    }
+}
 
 enum StreamCmd {
     Open {
@@ -76,6 +343,10 @@ struct CobaltConfig {
     height: u32,
     video_pixel_ratio: f32,
     pi3: bool,
+    video_max_width: u32,
+    video_max_height: u32,
+    video_max_fps: u32,
+    video_codecs: u32,
     wake: extern "C" fn(),
     on_frame: Option<CobaltFrameCallback>,
     on_dmabuf: Option<CobaltDmabufCallback>,
@@ -627,17 +898,25 @@ fn main() {
     };
 
     let pi3 = std::env::var("MATTE_BOARD").as_deref() == Ok("rpi3");
+    let decoders = match app.decoders() {
+        Ok(d) => Some(d),
+        Err(e) => {
+            eprintln!("[matte-cobalt] decoders unavailable, using defaults: {e:?}");
+            None
+        }
+    };
+    let caps = video_caps(pi3, decoders.as_ref());
     let profile = std::env::var("COBALT_UI").unwrap_or_default();
     let profile = match profile.as_str() {
         "" | "auto" if pi3 => "720p",
         other => other,
     };
-    let (max_w, max_h) = if pi3 { (1920, 1080) } else { (3840, 2160) };
+    let (max_w, max_h) = (caps.max_width, caps.max_height);
     let (render_w, render_h) = render::size(w, h, profile);
     // Keep the allocated UI surface stable across display mode changes.
-    // YouTube offers no quality above the screen size it is told. Report 4K
-    // whatever the TV, as Matte scales the video down to fit; a Pi 3 can't
-    // decode that much and keeps the TV's own size.
+    // YouTube offers no quality above the screen size it is told. Report the
+    // box's sustainable video ceiling whatever the TV, as Matte scales the
+    // video down to fit; a Pi 3 can't decode that much and keeps the TV's own size.
     let output_ratio = |w: u32, h: u32| {
         let (w, h) = if pi3 {
             (w.min(max_w), h.min(max_h))
@@ -667,7 +946,10 @@ fn main() {
             }
         }
     };
-    eprintln!("[matte-cobalt] stage {w}x{h}, UI {render_w}x{render_h}, video ratio {video_ratio}, GPU {render_node:?}");
+    eprintln!(
+        "[matte-cobalt] stage {w}x{h}, UI {render_w}x{render_h}, video max {}x{}@{} codecs=0x{:x}, video ratio {video_ratio}, GPU {render_node:?}",
+        caps.max_width, caps.max_height, caps.max_fps, caps.codecs
+    );
     let mut gpu_surface = if render_node.is_some() {
         match app.create_gpu_surface(render_w, render_h) {
             Ok(surface) => Some(surface),
@@ -730,6 +1012,10 @@ fn main() {
         height: render_h,
         video_pixel_ratio: video_ratio,
         pi3,
+        video_max_width: caps.max_width,
+        video_max_height: caps.max_height,
+        video_max_fps: caps.max_fps,
+        video_codecs: caps.codecs,
         wake,
         on_frame: software.then_some(on_cobalt_frame),
         on_dmabuf: (!software).then_some(on_cobalt_dmabuf),

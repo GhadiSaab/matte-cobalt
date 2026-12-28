@@ -53,6 +53,12 @@ void matte_cobalt_stream_event(int kind, int64_t position_ms, bool paused, bool 
 // Matte refused to open `stream`: no event will come for it (any thread).
 void matte_cobalt_stream_refused(uint32_t stream, const char* error);
 
+#define MATTE_VIDEO_H264    (1u << 0)
+#define MATTE_VIDEO_VP9     (1u << 1)
+#define MATTE_VIDEO_VP9_HDR (1u << 2)
+#define MATTE_VIDEO_AV1     (1u << 3)
+#define MATTE_VIDEO_VP8     (1u << 4)
+
 typedef struct CobaltConfig {
     const char* lib_path;
     const char* content_dir;
@@ -66,6 +72,11 @@ typedef struct CobaltConfig {
     uint32_t height;
     float video_pixel_ratio;
     bool pi3;
+    // Video capability limits (0 = defaults for pi3 vs non-pi3).
+    uint32_t video_max_width;
+    uint32_t video_max_height;
+    uint32_t video_max_fps;
+    uint32_t video_codecs;
     void (*wake)(void);
     CobaltFrameCallback on_frame;
     CobaltDmabufCallback on_dmabuf;
